@@ -48,9 +48,16 @@ export class ProviderConnections {
   async resolveCredential(id: string) {
     const definition = registeredProvider(id);
     if (definition?.integration === 'account' || definition?.integration === 'agent') return { key: '', source: 'none' as const };
-    const saved = isGatewayProvider(id) ? (await this.gatewayKeys())[id] : (await this.keys())[id];
-    const env = definition?.keyEnvironment ? process.env[definition.keyEnvironment] : undefined;
-    return { key: saved || env || '', source: saved ? 'stored' as const : env ? 'environment' as const : 'none' as const };
+    if (isGatewayProvider(id)) {
+      const saved = (await this.gatewayKeys())[id];
+      const env = definition?.keyEnvironment ? process.env[definition.keyEnvironment] : undefined;
+      return { key: saved || env || '', source: saved ? 'stored' as const : env ? 'environment' as const : 'none' as const };
+    }
+    const [config, keys] = await Promise.all([this.config(), this.keys()]);
+    const saved = keys[id];
+    const savedHash = config.providers[id]?.keyHash;
+    if (saved && savedHash && hash(saved) !== savedHash) return { key: '', source: 'none' as const };
+    return { key: saved || '', source: saved ? 'stored' as const : 'none' as const };
   }
   async credential(id: string) { return (await this.resolveCredential(id)).key; }
   async baseUrl(id: string) {
@@ -68,12 +75,14 @@ export class ProviderConnections {
     }));
     return [...definitions, ...custom].map(definition => {
       const saved = config.providers[definition.id] ?? {};
-      const configured = Boolean(keys[definition.id]), enabled = saved.enabled ?? configured;
+      const rawKey = keys[definition.id];
+      const keyMismatch = Boolean(rawKey && saved.keyHash && hash(rawKey) !== saved.keyHash);
+      const configured = Boolean(rawKey) && !keyMismatch, enabled = saved.enabled ?? configured;
       const baseUrl = saved.baseUrl ?? definition.baseUrl;
       const available = configured && enabled && Boolean(baseUrl) && !definition.setupRequired;
       const kinds = [...new Set([...definition.kinds, ...config.models.filter(model => model.provider === definition.id).map(model => model.kind)])];
       return publicProviderConnection({ ...definition, ...saved, baseUrl, kinds, custom: !!saved.custom, configured, enabled, available,
-        credentialSource: configured ? 'stored' : 'none', reason: definition.setupRequired ? 'This provider requires a dedicated integration. Use a compatible API endpoint as a custom provider.' : !configured ? 'API key required' : !enabled ? 'Disabled' : 'Configured; availability and quota are checked when generating' });
+        credentialSource: configured ? 'stored' : 'none', reason: definition.setupRequired ? 'This provider requires a dedicated integration. Use a compatible API endpoint as a custom provider.' : keyMismatch ? 'Provider credentials did not finish saving; enter the API key again' : !configured ? 'API key required' : !enabled ? 'Disabled' : 'Configured; availability and quota are checked when generating' });
     });
   }
   async configure(id: string | null, input: Record<string, unknown>) {
@@ -102,12 +111,33 @@ export class ProviderConnections {
       // Never send an old key to an edited origin. An explicit replacement is required.
       const originalUrl = previous.baseUrl ?? definitions.find(provider => provider.id === id)?.baseUrl;
       if (baseUrl && originalUrl && new URL(baseUrl).origin !== new URL(originalUrl).origin && input.apiKey === undefined && keys[providerId]) throw new Error('Enter the API key again when changing the API origin');
-      if (input.apiKey === null) { delete keys[providerId]; delete next.keyHash; }
-      else if (input.apiKey) { const trimmed = String(input.apiKey).trim(); keys[providerId] = trimmed; next.keyHash = hash(trimmed); }
+      if (input.apiKey === null) {
+        delete keys[providerId];
+        delete next.keyHash;
+      } else if (input.apiKey) {
+        const trimmed = String(input.apiKey).trim();
+        keys[providerId] = trimmed;
+        next.keyHash = hash(trimmed);
+      } else if (keys[providerId] && !next.keyHash) {
+        next.keyHash = hash(keys[providerId]);
+      }
       if (input.apiKey !== undefined || baseUrl && baseUrl !== originalUrl || input.protocol && input.protocol !== previous.protocol) next.revision = randomUUID();
       config.providers[providerId] = next;
-      await writeSettings(this.file('connection-secrets.json'), keys);
-      await writeSettings(this.file('connections.json'), config);
+      if (input.apiKey === null) {
+        // Clearing a key: remove the secret first so an interrupted write fails closed with no credential.
+        await writeSettings(this.file('connection-secrets.json'), keys);
+        await writeSettings(this.file('connections.json'), config);
+      } else if (input.apiKey) {
+        // Setting/rotating a key: commit connections.json (with new URL, revision, and keyHash) FIRST,
+        // then connection-secrets.json. Even on a legacy record that had no prior keyHash, an exit between
+        // writes leaves saved keyHash = hash(newKey) != hash(oldKey), failing closed across list(),
+        // resolveCredential(), sync(), submit(), and worker dispatch.
+        await writeSettings(this.file('connections.json'), config);
+        await writeSettings(this.file('connection-secrets.json'), keys);
+      } else {
+        // Key unchanged: single atomic connections.json write; no cross-file torn state possible.
+        await writeSettings(this.file('connections.json'), config);
+      }
     });
     return providerId;
   }

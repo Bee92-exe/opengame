@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { chmod, mkdir, writeFile, readFile, symlink, stat } from 'node:fs/promises';
+import { chmod, mkdir, writeFile, readFile, rm, symlink, stat } from 'node:fs/promises';
 import { fixture } from './fixtures.ts';
 import { transport } from './http.ts';
 import { execute, pluginRoot } from '../hyperframes.ts';
@@ -259,10 +260,9 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     });
     // Cancel the earlier queued job so tick() executes only queuedForSwap
     await gateway.cancel(job.id);
-    // Simulate the exact window inside connections.configure() between writing connection-secrets.json and connections.json:
+    // Simulate the exact window inside connections.configure() between writing connections.json and connection-secrets.json:
     // pause the update right after run() checks status() so run() hits its credential/origin read mid-update.
-    // Without the atomic store.lock snapshot in run(), the worker would read sk-fourth-secret paired with the old URL/revision
-    // and dispatch the replacement key to the old endpoint.
+    // The worker MUST block on store.lock until both writes finish, then reject with origin/config changed.
     const secretsFile = path.join(gateway.root, 'connection-secrets.json');
     const connectionsFile = path.join(gateway.root, 'connections.json');
     let enteredMidWrite!: () => void;
@@ -278,18 +278,19 @@ exec ${JSON.stringify(realFfprobe)} "$@"
       if (!interceptedStatus) {
         interceptedStatus = true;
         concurrentUpdate = store.lock(async () => {
-          const keys = JSON.parse(await readFile(secretsFile, 'utf8'));
-          keys[providerId] = 'sk-fourth-secret';
-          await writeFile(secretsFile, JSON.stringify(keys));
-          enteredMidWrite();
-          await midWriteGate;
           const cfg = JSON.parse(await readFile(connectionsFile, 'utf8'));
           cfg.providers[providerId] = {
             ...cfg.providers[providerId],
             baseUrl: 'https://fourth-tts.example.test/v1',
             revision: 'rev-fourth',
+            keyHash: createHash('sha256').update('sk-fourth-secret').digest('hex'),
           };
           await writeFile(connectionsFile, JSON.stringify(cfg));
+          enteredMidWrite();
+          await midWriteGate;
+          const keys = JSON.parse(await readFile(secretsFile, 'utf8'));
+          keys[providerId] = 'sk-fourth-secret';
+          await writeFile(secretsFile, JSON.stringify(keys));
         }).catch(err => { failMidWrite(err); throw err; });
         await midWriteReached;
       }
@@ -308,8 +309,8 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     assert.match(failedSwap.error!, /Provider API origin changed|Provider or model configuration changed/);
     assert.equal(sentRequests.length, 0);
 
-    // Crash-interrupted update (Codex R4 P1): replacement key persisted to connection-secrets.json while connections.json
-    // still holds the previous URL/revision/keyHash (no lock held). Worker MUST reject without sending the new key to the old endpoint.
+    // Crash-interrupted update (Codex R4/R5 P1):
+    // 1) Post-patch record: only connection-secrets.json overwritten while connections.json holds prior keyHash.
     gateway.status = origStatus;
     await gateway.connections.configure(providerId, {
       baseUrl: 'https://fifth-tts.example.test/v1',
@@ -324,7 +325,6 @@ exec ${JSON.stringify(realFfprobe)} "$@"
       idempotencyKey: 'worker-crash-interrupted',
       library: {},
     });
-    // Overwrite ONLY connection-secrets.json (simulating process exit before connections.json replacement)
     const crashKeys = JSON.parse(await readFile(secretsFile, 'utf8'));
     crashKeys[providerId] = 'sk-uncommitted-replacement';
     await writeFile(secretsFile, JSON.stringify(crashKeys));
@@ -332,15 +332,70 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     await Promise.all([...gateway.active.values()].map(task => task.done));
     const failedCrash = await gateway.getJob(queuedForCrash.id);
     assert.equal(failedCrash.state, 'failed');
-    assert.match(failedCrash.error!, /Provider or model configuration changed/);
+    assert.match(failedCrash.error!, /Provider is no longer available|Provider or model configuration changed/);
     assert.equal(sentRequests.length, 0);
+
+    // 2) Legacy record (no saved keyHash) + legacy queued job (no providerKeyHash):
+    // configure() commits connections.json (with new URL, revision, and keyHash) BEFORE connection-secrets.json.
+    // If process exits between those writes, connections.json holds the new keyHash while connection-secrets.json
+    // still holds the legacy key. Fresh submissions, legacy queued jobs, credential reads, and sync() MUST all fail closed.
+    await gateway.connections.configure(providerId, {
+      baseUrl: 'https://fifth-tts.example.test/v1',
+      apiKey: 'sk-legacy-fifth',
+      enabled: true,
+    });
+    const legacyCfg = JSON.parse(await readFile(connectionsFile, 'utf8'));
+    delete legacyCfg.providers[providerId].keyHash;
+    await writeFile(connectionsFile, JSON.stringify(legacyCfg));
+    const legacyQueued = await gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Legacy queued job without providerKeyHash',
+      idempotencyKey: 'worker-legacy-crash-interrupted',
+      library: {},
+    });
+    const legacyJobFile = path.join(gateway.root, 'jobs', `${legacyQueued.id}.json`);
+    const legacyJobData = JSON.parse(await readFile(legacyJobFile, 'utf8'));
+    delete legacyJobData.providerKeyHash;
+    await writeFile(legacyJobFile, JSON.stringify(legacyJobData));
+    // Simulate crash right after configure()'s first write (connections.json updated with new URL/revision/keyHash)
+    // and before its second write (connection-secrets.json still has sk-legacy-fifth).
+    const tornCfg = JSON.parse(await readFile(connectionsFile, 'utf8'));
+    tornCfg.providers[providerId] = {
+      ...tornCfg.providers[providerId],
+      baseUrl: 'https://sixth-tts.example.test/v1',
+      revision: 'rev-sixth',
+      keyHash: createHash('sha256').update('sk-sixth-secret').digest('hex'),
+    };
+    await writeFile(connectionsFile, JSON.stringify(tornCfg));
+    assert.equal(await gateway.connections.credential(providerId), '');
+    await assert.rejects(() => gateway.connections.sync(providerId), /Configure a compatible provider/);
+    await assert.rejects(() => gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Fresh submit must fail closed on torn legacy update',
+      idempotencyKey: 'fresh-submit-torn-legacy',
+      library: {},
+    }), /unavailable|configuration changed/);
+    await gateway.tick();
+    await Promise.all([...gateway.active.values()].map(task => task.done));
+    const failedLegacyCrash = await gateway.getJob(legacyQueued.id);
+    assert.equal(failedLegacyCrash.state, 'failed');
+    assert.match(failedLegacyCrash.error!, /Provider is no longer available|Provider API origin changed|Provider or model configuration changed/);
+    assert.equal(sentRequests.length, 0);
+
+    // Re-saving via configure() repairs the torn state cleanly.
+    await gateway.connections.configure(providerId, {
+      baseUrl: 'https://sixth-tts.example.test/v1',
+      apiKey: 'sk-sixth-secret',
+      enabled: true,
+    });
+    assert.equal(await gateway.connections.credential(providerId), 'sk-sixth-secret');
 
     // Disable-only edit after status() (Codex R4 P2): key, URL, revision, and models stay unchanged,
     // yet the atomic locked snapshot in run() MUST see available=false and abort before dispatch.
-    await gateway.connections.configure(providerId, {
-      apiKey: 'sk-fifth-secret',
-      enabled: true,
-    });
     const queuedForDisable = await gateway.submit({
       modality: 'audio',
       model: modelId,
@@ -363,6 +418,32 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     const failedDisable = await gateway.getJob(queuedForDisable.id);
     assert.equal(failedDisable.state, 'failed');
     assert.match(failedDisable.error!, /Provider is no longer available/);
+    assert.equal(sentRequests.length, 0);
+
+    // Disable during worker runtime probe (Codex R5 P2): status() returns available=true, worker enters
+    // requireLibraryMediaRuntime() (paused ffprobe), provider is disabled while probe is running, then probe finishes.
+    // The dispatch-boundary locked check MUST abort before adapter.generate() sends any request.
+    gateway.status = origStatus;
+    await gateway.connections.configure(providerId, { enabled: true });
+    const queuedForProbeDisable = await gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Disabled while worker waits on ffprobe',
+      idempotencyKey: 'worker-disabled-during-probe',
+      library: {},
+    });
+    await rm(marker, { force: true });
+    await rm(gate, { force: true });
+    process.env.HYPERFRAMES_FFPROBE_PATH = pausedProbe;
+    await gateway.tick();
+    await until(() => stat(marker).then(() => true, () => false));
+    await gateway.connections.configure(providerId, { enabled: false });
+    await writeFile(gate, 'go');
+    await Promise.all([...gateway.active.values()].map(task => task.done));
+    const failedProbeDisable = await gateway.getJob(queuedForProbeDisable.id);
+    assert.equal(failedProbeDisable.state, 'failed');
+    assert.match(failedProbeDisable.error!, /Provider is no longer available/);
     assert.equal(sentRequests.length, 0);
   } finally {
     await writeFile(gate, 'go').catch(() => {});

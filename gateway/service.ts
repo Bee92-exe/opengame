@@ -1584,17 +1584,31 @@ export class ModelGateway {
           }
           throw new Error('Provider is no longer available');
         }
+        if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider) && job.modality === 'audio') {
+          const effectiveParams = { ...job.model.defaults, ...job.parameters };
+          if (typeof effectiveParams.voice !== 'string' || !effectiveParams.voice.trim()) {
+            throw withErrorMeta(new Error('Choose a voice in parameters.voice'), { upstreamCode: 'invalid_request', errorSource: 'local' });
+          }
+        }
+        await requireLibraryMediaRuntime();
+        await mkdir(dir, { recursive: true, mode: 0o700 });
         if (job.model.provider === 'opendesign') {
-          // Read key, origin, and identity in one atomic lock snapshot so key rotation between reads can never evict the wrong catalog.
-          const snapshot = await this.store.lock(() => this.cloudContext());
-          if (!snapshot.key) throw new Error('Provider is no longer available');
+          // Read availability, key, origin, and identity in one atomic lock snapshot at the dispatch boundary
+          // (after status(), runtime probe, and mkdir) so a disable or key rotation cannot slip past preflight.
+          const snapshot = await this.store.lock(async () => {
+            const ctx = await this.cloudContext();
+            const saved = (await this.connections.gatewayConfig()).providers.opendesign ?? {};
+            const rejected = Boolean(ctx.key && saved.keyHash === hash(ctx.key) && saved.verification === 'rejected');
+            return { ...ctx, available: Boolean(ctx.key) && saved.enabled !== false && Boolean(ctx.baseUrl) && !rejected };
+          });
+          if (!snapshot.available || !snapshot.key) throw new Error('Provider is no longer available');
           if (job.providerOrigin !== snapshot.baseUrl) throw new Error('Provider API origin changed; the queued task was not submitted');
           key = snapshot.key;
           jobCloudIdentity = snapshot.identity;
         } else if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider)) {
           // Read compatible availability, credential, saved keyHash, origin, revision, and model modality atomically
-          // under store.lock so concurrent or crash-interrupted updates between connection-secrets.json and
-          // connections.json can never pair a replacement API key with the previous URL/revision or dispatch to a disabled provider.
+          // under store.lock at the dispatch boundary (after status(), runtime probe, and mkdir) so concurrent edits,
+          // disables during the probe, or crash-interrupted writes can never dispatch with stale state or mismatched keys.
           const snapshot = await this.store.lock(async () => ({
             available: (await this.connections.states()).find(p => p.id === job.model.provider)?.available,
             key: (await this.credential(job.model.provider)).key,
@@ -1615,17 +1629,22 @@ export class ModelGateway {
             throw new Error('Provider or model configuration changed; the queued task was not submitted');
           }
           key = snapshot.key;
+        } else if (isMediaProvider(job.model.provider)) {
+          const snapshot = await this.store.lock(async () => {
+            const cred = await this.credential(job.model.provider);
+            const saved = (await this.connections.gatewayConfig()).providers[job.model.provider] ?? {};
+            const rejected = Boolean(cred.key && saved.keyHash === hash(cred.key) && saved.verification === 'rejected');
+            return { key: cred.key, available: Boolean(cred.key) && saved.enabled !== false && !rejected };
+          });
+          if (!snapshot.available || !snapshot.key) throw new Error('Provider is no longer available');
+          key = snapshot.key;
+        } else if (job.model.provider === 'codex') {
+          const enabled = await this.store.lock(async () => (await this.connections.gatewayConfig()).providers.codex?.enabled !== false);
+          if (!enabled) throw new Error('Provider is no longer available');
+          key = '';
         } else {
           key = (await this.credential(job.model.provider)).key;
         }
-        await requireLibraryMediaRuntime();
-        if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider) && job.modality === 'audio') {
-          const effectiveParams = { ...job.model.defaults, ...job.parameters };
-          if (typeof effectiveParams.voice !== 'string' || !effectiveParams.voice.trim()) {
-            throw withErrorMeta(new Error('Choose a voice in parameters.voice'), { upstreamCode: 'invalid_request', errorSource: 'local' });
-          }
-        }
-        await mkdir(dir, { recursive: true, mode: 0o700 });
         let buffers: Buffer[];
         const inputs = (job.references ?? (job.reference ? [job.reference] : [])).map((item, index) => ({ file: path.join(dir, referenceFile(index, item.mimeType)), mimeType: item.mimeType, bytes: item.bytes }));
         const reference = inputs[0]?.file;
