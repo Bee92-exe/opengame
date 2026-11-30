@@ -10,6 +10,8 @@ import { verificationBinaries } from '../scripts/verify-export.ts';
 import { AssetLibrary, assetHash } from '../gateway/asset-library.ts';
 import { audioAssetTitle, classifyAudioKind } from '../shared/audio-kind.ts';
 import { probeLibraryMedia } from '../gateway/asset-probe.ts';
+import { clearLearnedOpenDesignUploadLimits } from '../gateway/reference-upload.ts';
+import { OPEN_DESIGN_LEGACY_UPLOAD_LIMIT_BYTES } from '../shared/asset-limits.ts';
 import { ModelGateway, gatewayFor } from '../gateway/service.ts';
 import { assetOperation } from '../gateway/asset-operations.ts';
 import { AssetConversations, type AssetAgentRpc } from '../gateway/asset-chat.ts';
@@ -530,11 +532,14 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     assert.equal(sentRequests[0].url, 'https://seventh-tts.example.test/v1/models');
     assert.equal(sentRequests[0].auth, 'Bearer sk-seventh-secret');
 
-    // OpenDesign reference upload pre-POST guard (Codex R7 P2): rotating or disabling opendesign after
-    // run()'s initial dispatch lock and before uploadAttempt() issues POST /uploads MUST abort inside
-    // uploadAttempt()'s progress('uploading') with zero outbound upload/submit requests.
+    // OpenDesign reference upload pre-POST guard (Codex R7/R8 P2): rotating opendesign while returning the
+    // first 413 (after the old pre-prepare progress('uploading') would already have completed) MUST abort inside
+    // uploadAttempt()'s progress('uploading') after local compression, sending NO retry POST /uploads.
+    clearLearnedOpenDesignUploadLimits();
     let cloudUploadCalls = 0;
-    const cloudGateway = new ModelGateway(store, {
+    let cloudSubmitCalls = 0;
+    let cloudGateway!: ModelGateway;
+    cloudGateway = new ModelGateway(store, {
       detect: async () => [],
       fetcher: (async (input: string | URL) => {
         const url = String(input);
@@ -547,10 +552,20 @@ exec ${JSON.stringify(realFfprobe)} "$@"
             }],
           });
         }
-        if (url.includes('/api/v1/media/uploads') || url.includes('/api/v1/media/images')) {
+        if (url.endsWith('/api/v1/media/uploads')) {
           cloudUploadCalls++;
+          if (cloudUploadCalls === 1) {
+            // Rotate key right as the first >2 MiB upload receives 413 so compression runs with the stale key
+            // captured in uploadInputs; the retry attempt MUST re-verify inside uploadAttempt() and abort before POST #2.
+            await cloudGateway.configureProvider('opendesign', { apiKey: 'sk-cloud-rotated' });
+            return Response.json({ error: 'asset_too_large' }, { status: 413 });
+          }
+          return Response.json({ error: 'must not send retry POST /uploads after key rotation' }, { status: 500 });
         }
-        return Response.json({ error: 'must not reach upload or submit' }, { status: 500 });
+        if (url.includes('/api/v1/media/images')) {
+          cloudSubmitCalls++;
+        }
+        return Response.json({ error: 'must not reach submit' }, { status: 500 });
       }) as typeof fetch,
     });
     try {
@@ -560,49 +575,32 @@ exec ${JSON.stringify(realFfprobe)} "$@"
         enabled: true,
       });
       await cloudGateway.ensureCloudCatalogFresh(true);
-      const refPath = await image(store.directory, 'cloud-ref.png', 'green');
-      const refAsset = await new AssetLibrary(store).importFile(refPath, { requestId: 'cloud-ref-upload', name: 'Ref' });
+      const bigRefPath = path.join(store.directory, 'cloud-ref-big.png');
+      const genBig = await execute(
+        verificationBinaries().ffmpeg,
+        ['-v', 'error', '-f', 'lavfi', '-i', "nullsrc=s=1300x1300,format=rgb24,geq=r='random(1)*255':g='random(2)*255':b='random(3)*255'", '-frames:v', '1', '-y', bigRefPath],
+        store.directory,
+        30_000,
+      );
+      assert.equal(genBig.code, 0, genBig.stderr);
+      assert.ok((await stat(bigRefPath)).size > OPEN_DESIGN_LEGACY_UPLOAD_LIMIT_BYTES);
+      const refAsset = await new AssetLibrary(store).importFile(bigRefPath, { requestId: 'cloud-ref-upload', name: 'Big Ref' });
       const cloudJob = await cloudGateway.submit({
         modality: 'image',
         model: 'opendesign:cloud-edit',
-        prompt: 'Edit with reference',
-        idempotencyKey: 'cloud-upload-rotate-guard',
+        prompt: 'Edit with >2 MiB reference',
+        idempotencyKey: 'cloud-upload-413-rotate-guard',
         library: { references: [{ assetId: refAsset.id, versionId: refAsset.currentVersionId }] },
       });
-      let sawCloudDispatchCheck = false;
-      let rotatedBeforeUpload = false;
-      const origGatewayConfig = cloudGateway.connections.gatewayConfig.bind(cloudGateway.connections);
-      const origCloudLock = store.lock.bind(store);
-      cloudGateway.connections.gatewayConfig = async () => {
-        sawCloudDispatchCheck = true;
-        return origGatewayConfig();
-      };
-      store.lock = (async <T>(fn: () => Promise<T>): Promise<T> => {
-        const prev = sawCloudDispatchCheck;
-        sawCloudDispatchCheck = false;
-        const result = await origCloudLock(fn);
-        if (sawCloudDispatchCheck && !rotatedBeforeUpload) {
-          rotatedBeforeUpload = true;
-          cloudGateway.connections.gatewayConfig = origGatewayConfig;
-          store.lock = origCloudLock;
-          await cloudGateway.configureProvider('opendesign', { apiKey: 'sk-cloud-rotated' });
-        }
-        sawCloudDispatchCheck ||= prev;
-        return result;
-      }) as typeof store.lock;
-      try {
-        await cloudGateway.tick();
-        await Promise.all([...cloudGateway.active.values()].map(task => task.done));
-      } finally {
-        cloudGateway.connections.gatewayConfig = origGatewayConfig;
-        store.lock = origCloudLock;
-      }
-      assert.equal(rotatedBeforeUpload, true);
+      await cloudGateway.tick();
+      await Promise.all([...cloudGateway.active.values()].map(task => task.done));
       const failedCloud = await cloudGateway.getJob(cloudJob.id);
       assert.equal(failedCloud.state, 'failed');
       assert.match(failedCloud.error!, /Provider or model configuration changed/);
-      assert.equal(cloudUploadCalls, 0);
+      assert.equal(cloudUploadCalls, 1);
+      assert.equal(cloudSubmitCalls, 0);
     } finally {
+      clearLearnedOpenDesignUploadLimits();
       await cloudGateway.close();
     }
   } finally {
