@@ -19,6 +19,10 @@ test('README installation instructions and executable examples retain their full
 
 test('presentation documents and game template content skip product regressions', () => {
   assert.equal(classifyChanges(['README.md', 'docs/README.ja.md']).full, false);
+  assert.equal(classifyChanges(['README.ja.md']).full, false);
+  assert.deepEqual(classifyChanges(['README.ja.md']), {
+    full: false, maintainability: false, documents: ['README.ja.md'],
+  });
   assert.equal(classifyChanges(['README.md']).maintainability, false);
   assert.deepEqual(classifyChanges(['templates/games/racer/game.js', 'README.md']), {
     full: false, maintainability: false, documents: ['README.md'],
@@ -44,7 +48,7 @@ test('code, dependency and analysis configuration changes retain maintainability
 });
 
 test('documentation checks validate real local references and reject product inputs', async () => {
-  await checkDocs(['README.md', 'README.zh-CN.md', 'docs/README.md', 'docs/README.ja.md', 'docs/README.zh-CN.md']);
+  await checkDocs(['README.md', 'README.zh-CN.md', 'README.ja.md', 'docs/README.md', 'docs/README.ja.md', 'docs/README.zh-CN.md']);
   await assert.rejects(checkDocs(['install.md']), /Not a presentation document/);
 });
 
