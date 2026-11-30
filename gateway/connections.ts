@@ -239,10 +239,15 @@ export class ProviderConnections {
   }
   async defaults() { const [config, gateway] = await Promise.all([this.config(), this.gatewayConfig()]); return { ...config.defaults, ...gateway.routes }; }
   async sync(id: string) {
-    const revision = await this.identity(id);
-    const provider = (await this.list()).find(p => p.id === id);
-    if (!provider?.configured || provider.setupRequired) throw new Error('Configure a compatible provider before syncing models');
-    const base = connectionBaseUrl(provider.baseUrl), key = await this.credential(id);
+    const { revision, provider, base, key } = await this.store.lock(async () => {
+      const revision = await this.identity(id);
+      const provider = (await this.list()).find(p => p.id === id);
+      if (!provider?.configured || provider.setupRequired) throw new Error('Configure a compatible provider before syncing models');
+      const base = connectionBaseUrl(provider.baseUrl);
+      const key = await this.credential(id);
+      if (!key) throw new Error('Configure a compatible provider before syncing models');
+      return { revision, provider, base, key };
+    });
     const headers: Record<string, string> = provider.protocol === 'anthropic' ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' }
       : provider.protocol === 'google' ? { 'x-goog-api-key': key } : { Authorization: `Bearer ${key}` };
     const models: DirectoryModel[] = []; let cursor = '';

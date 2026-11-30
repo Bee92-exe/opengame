@@ -1552,17 +1552,70 @@ export class ModelGateway {
         },
       ).finally(() => { checking = false; });
     }, 500);
+    const verifyDispatchLocked = async (): Promise<{ key: string; cloudIdentity?: string }> => {
+      if (job.model.provider === 'opendesign') {
+        const ctx = await this.cloudContext();
+        const saved = (await this.connections.gatewayConfig()).providers.opendesign ?? {};
+        const rejected = Boolean(ctx.key && saved.keyHash === hash(ctx.key) && saved.verification === 'rejected');
+        if (!ctx.key || saved.enabled === false || !ctx.baseUrl || rejected) throw new Error('Provider is no longer available');
+        if (job.providerOrigin !== ctx.baseUrl) throw new Error('Provider API origin changed; the queued task was not submitted');
+        return { key: ctx.key, cloudIdentity: ctx.identity };
+      }
+      if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider)) {
+        const available = (await this.connections.states()).find(p => p.id === job.model.provider)?.available;
+        const liveKey = (await this.credential(job.model.provider)).key;
+        const savedKeyHash = await this.connections.keyHash(job.model.provider);
+        const baseUrl = await this.connections.baseUrl(job.model.provider);
+        const revision = await this.connections.identity(job.model.provider);
+        const models = await this.connections.mediaModels();
+        if (!available || !liveKey) throw new Error('Provider is no longer available');
+        if (job.providerOrigin !== baseUrl) throw new Error('Provider API origin changed; the queued task was not submitted');
+        const liveKeyHash = hash(liveKey);
+        if (
+          (savedKeyHash && liveKeyHash !== savedKeyHash)
+          || (job.providerKeyHash && liveKeyHash !== job.providerKeyHash)
+          || job.providerRevision !== revision
+          || !models.some(model => model.id === job.model.id && model.modality === job.modality)
+        ) {
+          throw new Error('Provider or model configuration changed; the queued task was not submitted');
+        }
+        return { key: liveKey };
+      }
+      if (isMediaProvider(job.model.provider)) {
+        const cred = await this.credential(job.model.provider);
+        const saved = (await this.connections.gatewayConfig()).providers[job.model.provider] ?? {};
+        const rejected = Boolean(cred.key && saved.keyHash === hash(cred.key) && saved.verification === 'rejected');
+        if (!cred.key || saved.enabled === false || rejected) throw new Error('Provider is no longer available');
+        return { key: cred.key };
+      }
+      if (job.model.provider === 'codex') {
+        const enabled = (await this.connections.gatewayConfig()).providers.codex?.enabled !== false;
+        if (!enabled) throw new Error('Provider is no longer available');
+        return { key: '' };
+      }
+      return { key: (await this.credential(job.model.provider)).key };
+    };
     const progress = async (phase: string, remoteId?: string, download?: GenerationJob['download']) => {
       const now = Date.now();
+      await this.store.lock(async () => {
+        const current = await this.getJob(job.id);
+        if (current.state !== 'running') { controller.abort(); return; }
+        // Re-verify provider availability and bound credentials atomically inside the final pre-request lock
+        // so a disable or rotation completing before progress('submitting'|'uploading') (or codex 'generating')
+        // aborts before the adapter issues its first outbound request.
+        if (!current.remoteId && !remoteId && (phase === 'submitting' || phase === 'uploading' || (job.model.provider === 'codex' && phase === 'generating'))) {
+          const verified = await verifyDispatchLocked();
+          if (verified.key !== key) throw new Error('Provider or model configuration changed; the queued task was not submitted');
+        }
+        current.phase = phase; if (remoteId) { current.remoteId = remoteId; job.remoteId = remoteId; } if (download) current.download = download;
+        if (phase === 'remote_failed') current.remoteTerminal = true;
+        current.updatedAt = now; await this.saveJob(current);
+      });
       stages.markStage(phase, {
         isAgentProvider: job.model.provider === 'codex',
         remoteId: remoteId ?? job.remoteId,
         now,
       });
-      await this.store.lock(async () => { const current = await this.getJob(job.id); if (current.state !== 'running') { controller.abort(); return; }
-        current.phase = phase; if (remoteId) { current.remoteId = remoteId; job.remoteId = remoteId; } if (download) current.download = download;
-        if (phase === 'remote_failed') current.remoteTerminal = true;
-        current.updatedAt = now; await this.saveJob(current); });
     };
     try {
       retained ||= await lstat(path.join(dir, 'outputs.json')).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
@@ -1592,59 +1645,12 @@ export class ModelGateway {
         }
         await requireLibraryMediaRuntime();
         await mkdir(dir, { recursive: true, mode: 0o700 });
-        if (job.model.provider === 'opendesign') {
-          // Read availability, key, origin, and identity in one atomic lock snapshot at the dispatch boundary
-          // (after status(), runtime probe, and mkdir) so a disable or key rotation cannot slip past preflight.
-          const snapshot = await this.store.lock(async () => {
-            const ctx = await this.cloudContext();
-            const saved = (await this.connections.gatewayConfig()).providers.opendesign ?? {};
-            const rejected = Boolean(ctx.key && saved.keyHash === hash(ctx.key) && saved.verification === 'rejected');
-            return { ...ctx, available: Boolean(ctx.key) && saved.enabled !== false && Boolean(ctx.baseUrl) && !rejected };
-          });
-          if (!snapshot.available || !snapshot.key) throw new Error('Provider is no longer available');
-          if (job.providerOrigin !== snapshot.baseUrl) throw new Error('Provider API origin changed; the queued task was not submitted');
-          key = snapshot.key;
-          jobCloudIdentity = snapshot.identity;
-        } else if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider)) {
-          // Read compatible availability, credential, saved keyHash, origin, revision, and model modality atomically
-          // under store.lock at the dispatch boundary (after status(), runtime probe, and mkdir) so concurrent edits,
-          // disables during the probe, or crash-interrupted writes can never dispatch with stale state or mismatched keys.
-          const snapshot = await this.store.lock(async () => ({
-            available: (await this.connections.states()).find(p => p.id === job.model.provider)?.available,
-            key: (await this.credential(job.model.provider)).key,
-            savedKeyHash: await this.connections.keyHash(job.model.provider),
-            baseUrl: await this.connections.baseUrl(job.model.provider),
-            revision: await this.connections.identity(job.model.provider),
-            models: await this.connections.mediaModels(),
-          }));
-          if (!snapshot.available || !snapshot.key) throw new Error('Provider is no longer available');
-          if (job.providerOrigin !== snapshot.baseUrl) throw new Error('Provider API origin changed; the queued task was not submitted');
-          const liveKeyHash = hash(snapshot.key);
-          if (
-            (snapshot.savedKeyHash && liveKeyHash !== snapshot.savedKeyHash)
-            || (job.providerKeyHash && liveKeyHash !== job.providerKeyHash)
-            || job.providerRevision !== snapshot.revision
-            || !snapshot.models.some(model => model.id === job.model.id && model.modality === job.modality)
-          ) {
-            throw new Error('Provider or model configuration changed; the queued task was not submitted');
-          }
-          key = snapshot.key;
-        } else if (isMediaProvider(job.model.provider)) {
-          const snapshot = await this.store.lock(async () => {
-            const cred = await this.credential(job.model.provider);
-            const saved = (await this.connections.gatewayConfig()).providers[job.model.provider] ?? {};
-            const rejected = Boolean(cred.key && saved.keyHash === hash(cred.key) && saved.verification === 'rejected');
-            return { key: cred.key, available: Boolean(cred.key) && saved.enabled !== false && !rejected };
-          });
-          if (!snapshot.available || !snapshot.key) throw new Error('Provider is no longer available');
-          key = snapshot.key;
-        } else if (job.model.provider === 'codex') {
-          const enabled = await this.store.lock(async () => (await this.connections.gatewayConfig()).providers.codex?.enabled !== false);
-          if (!enabled) throw new Error('Provider is no longer available');
-          key = '';
-        } else {
-          key = (await this.credential(job.model.provider)).key;
-        }
+        // Validate provider availability, credentials, saved keyHash, origin, revision, and model modality
+        // atomically under store.lock after status(), runtime probe, and mkdir (and re-verified inside
+        // progress('submitting'|'uploading'|codex 'generating') immediately before the first outbound request).
+        const dispatch = await this.store.lock(() => verifyDispatchLocked());
+        key = dispatch.key;
+        if (dispatch.cloudIdentity !== undefined) jobCloudIdentity = dispatch.cloudIdentity;
         let buffers: Buffer[];
         const inputs = (job.references ?? (job.reference ? [job.reference] : [])).map((item, index) => ({ file: path.join(dir, referenceFile(index, item.mimeType)), mimeType: item.mimeType, bytes: item.bytes }));
         const reference = inputs[0]?.file;

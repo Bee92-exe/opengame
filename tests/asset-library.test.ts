@@ -138,6 +138,9 @@ exec ${JSON.stringify(realFfprobe)} "$@"
       const auth = new Headers(init.headers).get('authorization');
       const body = init.body ? JSON.parse(String(init.body)) : undefined;
       sentRequests.push({ url, auth, body });
+      if (url.endsWith('/models')) {
+        return Response.json({ data: [{ id: 'tts-swap', architecture: { output_modalities: ['audio'] } }] });
+      }
       return new Response(Buffer.from('ID3mock'), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
     }) as typeof fetch,
   });
@@ -445,6 +448,87 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     assert.equal(failedProbeDisable.state, 'failed');
     assert.match(failedProbeDisable.error!, /Provider is no longer available/);
     assert.equal(sentRequests.length, 0);
+
+    // Disable right before compatibleProvider's progress('submitting') write (Codex R6 P2):
+    // run()'s initial dispatch-boundary snapshot succeeds with available=true, then the provider is disabled
+    // before compatibleProvider awaits progress('submitting'). The re-verification inside progress('submitting')
+    // MUST abort before fetcher() issues the first outbound request.
+    if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
+    await gateway.connections.configure(providerId, { enabled: true });
+    const queuedForProgressDisable = await gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Disabled right before compatible progress(submitting)',
+      idempotencyKey: 'worker-disabled-before-submitting',
+      library: {},
+    });
+    let sawDispatchCheck = false;
+    let disabledBeforeSubmitting = false;
+    const origMediaModels = gateway.connections.mediaModels.bind(gateway.connections);
+    const origLock = store.lock.bind(store);
+    gateway.connections.mediaModels = async () => {
+      sawDispatchCheck = true;
+      return origMediaModels();
+    };
+    store.lock = (async <T>(fn: () => Promise<T>): Promise<T> => {
+      const prev = sawDispatchCheck;
+      sawDispatchCheck = false;
+      const result = await origLock(fn);
+      if (sawDispatchCheck && !disabledBeforeSubmitting) {
+        disabledBeforeSubmitting = true;
+        gateway.connections.mediaModels = origMediaModels;
+        store.lock = origLock;
+        await gateway.connections.configure(providerId, { enabled: false });
+      }
+      sawDispatchCheck ||= prev;
+      return result;
+    }) as typeof store.lock;
+    try {
+      await gateway.tick();
+      await Promise.all([...gateway.active.values()].map(task => task.done));
+    } finally {
+      gateway.connections.mediaModels = origMediaModels;
+      store.lock = origLock;
+    }
+    assert.equal(disabledBeforeSubmitting, true);
+    const failedProgressDisable = await gateway.getJob(queuedForProgressDisable.id);
+    assert.equal(failedProgressDisable.state, 'failed');
+    assert.match(failedProgressDisable.error!, /Provider is no longer available/);
+    assert.equal(sentRequests.length, 0);
+
+    // Catalogue sync atomic snapshot (Codex R6 P1): concurrent rotation between connections.json and
+    // connection-secrets.json MUST block sync() on store.lock so sync() never sends a mismatched endpoint/key pair.
+    await gateway.connections.configure(providerId, { enabled: true });
+    let enteredSyncRotation!: () => void;
+    let failSyncRotation!: (error: unknown) => void;
+    const syncRotationReached = new Promise<void>((resolve, reject) => { enteredSyncRotation = resolve; failSyncRotation = reject; });
+    let releaseSyncRotation!: () => void;
+    const syncRotationGate = new Promise<void>(resolve => { releaseSyncRotation = resolve; });
+    const syncRotation = store.lock(async () => {
+      const cfg = JSON.parse(await readFile(connectionsFile, 'utf8'));
+      cfg.providers[providerId] = {
+        ...cfg.providers[providerId],
+        baseUrl: 'https://seventh-tts.example.test/v1',
+        revision: 'rev-seventh',
+        keyHash: createHash('sha256').update('sk-seventh-secret').digest('hex'),
+      };
+      await writeFile(connectionsFile, JSON.stringify(cfg));
+      enteredSyncRotation();
+      await syncRotationGate;
+      const keys = JSON.parse(await readFile(secretsFile, 'utf8'));
+      keys[providerId] = 'sk-seventh-secret';
+      await writeFile(secretsFile, JSON.stringify(keys));
+    }).catch(err => { failSyncRotation(err); throw err; });
+    await syncRotationReached;
+    const syncPromise = gateway.connections.sync(providerId);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(sentRequests.length, 0);
+    releaseSyncRotation();
+    await Promise.all([syncRotation, syncPromise]);
+    assert.equal(sentRequests.length, 1);
+    assert.equal(sentRequests[0].url, 'https://seventh-tts.example.test/v1/models');
+    assert.equal(sentRequests[0].auth, 'Bearer sk-seventh-secret');
   } finally {
     await writeFile(gate, 'go').catch(() => {});
     await gateway.close();
