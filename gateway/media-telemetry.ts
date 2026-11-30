@@ -435,7 +435,8 @@ export function classifyRejectionError(error: unknown): {
   if (message.startsWith('CAPABILITY_UNAVAILABLE:')) return { reason: 'CAPABILITY_UNAVAILABLE', category: 'provider_unavailable' };
   if (message.startsWith('CAPABILITY_MODEL_INCOMPATIBLE:')) return { reason: 'CAPABILITY_MODEL_INCOMPATIBLE', category: 'client_validation' };
   if (message.startsWith('CAPABILITY_EXECUTOR_UNSUPPORTED:')) return { reason: 'CAPABILITY_MODEL_INCOMPATIBLE', category: 'client_validation' };
-  if (message.startsWith('REQUEST_ID_CONFLICT:') || message.startsWith('REQUEST_IN_PROGRESS:')) return { reason: 'IDEMPOTENCY_CONFLICT', category: 'client_validation' };
+  if (message.startsWith('REQUEST_ID_CONFLICT:')) return { reason: 'IDEMPOTENCY_CONFLICT', category: 'client_validation' };
+  if (message.startsWith('REQUEST_IN_PROGRESS:')) return { reason: 'REQUEST_IN_PROGRESS', category: 'client_validation' };
   if (message.startsWith('SAVE_NOT_AVAILABLE:')) return { reason: 'SAVE_UNAVAILABLE', category: 'local_storage' };
   if (message.startsWith('PROJECT_NOT_FOUND') || lower === 'project not found') return { reason: 'PROJECT_NOT_FOUND', category: 'project_missing' };
 

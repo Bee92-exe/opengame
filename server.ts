@@ -1805,7 +1805,11 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         || message === 'FILE_NOT_FOUND'
         || message === 'FILE_ROOT_NOT_FOUND'
           ? 404
-          : message === 'REQUEST_ID_CONFLICT' || error instanceof Conflict || (error as any).code === 'NATIVE_RUNTIME_NOT_READY'
+          : message === 'REQUEST_ID_CONFLICT'
+            || message.startsWith('REQUEST_ID_CONFLICT:')
+            || message.startsWith('REQUEST_IN_PROGRESS:')
+            || error instanceof Conflict
+            || (error as any).code === 'NATIVE_RUNTIME_NOT_READY'
             ? 409
             : 400;
       json(res, status, { error: message, ...((error as any).code === 'NATIVE_RUNTIME_NOT_READY' ? { code: (error as any).code, applied: false, runtime: (error as any).details } : {}) });

@@ -274,7 +274,7 @@ test('Codex generation persists actual bytes in the originating project after sw
   const input = { modality: 'image' as const, prompt: 'lake', parameters: { aspect_ratio: '16:9' }, idempotencyKey: 'one-image' };
   const queued = await gateway.submit(input);
   assert.equal((await gateway.submit(input)).id, queued.id);
-  await assert.rejects(gateway.submit({ ...input, prompt: 'another' }), /Idempotency/);
+  await assert.rejects(gateway.submit({ ...input, prompt: 'another' }), /REQUEST_ID_CONFLICT/);
   const nextId = randomUUID();
   await cp(store.projectDirectory, store.projectDirectoryFor(nextId), { recursive: true });
   await store.lock(() => store.selectProject(nextId, { id: nextId, title: 'Another project' }));

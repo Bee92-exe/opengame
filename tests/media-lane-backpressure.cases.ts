@@ -6,7 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fixture } from './fixtures.ts';
 import { createTracker } from '../tracking/core.ts';
 import { omEvents } from '../tracking/events.ts';
-import { extractUpstreamErrorCode, mediaGenerationError } from '../tracking/tool-fields.ts';
+import { extractUpstreamErrorCode, mediaGenerationError, trackingError } from '../tracking/tool-fields.ts';
+import { classifyRejectionError } from '../gateway/media-telemetry.ts';
 import { ModelGateway } from '../gateway/service.ts';
 import { accountTerminalTaskMessage, OpenDesignAccount } from '../gateway/account.ts';
 import { clearLocalAgentResolveCache, detectAgents, generateCodexImage } from '../gateway/agents.ts';
@@ -993,7 +994,7 @@ test('account terminal task failures surface differentiated user-friendly messag
   }
 }));
 
-test('Gateway library idempotency scopes by conversationId, expires stale terminal keys after 1h, and gives actionable conflict guidance', () => fixture(async store => {
+test('Gateway library idempotency scopes by conversationId, enforces strict billing guard across states and age, and gives structured REQUEST_ID_CONFLICT guidance', () => fixture(async store => {
   let submitCount = 0;
   const fetcher = (async (input: string | URL, init: RequestInit = {}) => {
     const url = String(input);
@@ -1052,7 +1053,7 @@ test('Gateway library idempotency scopes by conversationId, expires stale termin
     });
     assert.equal(replay.id, first.id);
 
-    // Different prompt in same conversation within 1h still raises IDEMPOTENCY_CONFLICT with requestId guidance.
+    // Different prompt in same conversation raises structured REQUEST_ID_CONFLICT with job id, state, and guidance.
     await assert.rejects(
       gateway.submit({
         modality: 'image',
@@ -1061,7 +1062,18 @@ test('Gateway library idempotency scopes by conversationId, expires stale termin
         idempotencyKey: 'img-1',
         library: { title: 'Hero v2', conversationId: convA },
       }),
-      (err: any) => /requestId/i.test(String(err?.message)) && /new unique/i.test(String(err?.message)),
+      (err: any) => {
+        const msg = String(err?.message ?? '');
+        assert.match(msg, /^REQUEST_ID_CONFLICT:/);
+        assert.ok(msg.includes(first.id), `expected job id ${first.id} in: ${msg}`);
+        assert.match(msg, /\(completed\)/);
+        assert.match(msg, /requestId/i);
+        assert.match(msg, /new unique/i);
+        assert.doesNotMatch(msg, /idempotency key/i);
+        assert.equal(trackingError(err), 'REQUEST_ID_CONFLICT');
+        assert.deepEqual(classifyRejectionError(err), { reason: 'IDEMPOTENCY_CONFLICT', category: 'client_validation' });
+        return true;
+      },
     );
 
     // Different conversation can safely reuse the same short key ('img-1') without colliding.
@@ -1074,8 +1086,10 @@ test('Gateway library idempotency scopes by conversationId, expires stale termin
     });
     assert.notEqual(otherConv.id, first.id);
     await waitForJob(otherConv.id);
+    assert.equal(submitCount, 2);
 
-    // Backdate first job's updatedAt/createdAt beyond the 1h conflict TTL; same conversation with different prompt now succeeds.
+    // Strict billing guard: even after >1h, reusing the same requestId for different inputs in the same conversation
+    // MUST still be rejected with REQUEST_ID_CONFLICT and zero additional upstream submissions.
     const jobFile = path.join(gateway.root, 'jobs', `${first.id}.json`);
     const targetJob = JSON.parse(await readFile(jobFile, 'utf8'));
     const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
@@ -1083,18 +1097,19 @@ test('Gateway library idempotency scopes by conversationId, expires stale termin
     targetJob.updatedAt = twoHoursAgo;
     await writeFile(jobFile, JSON.stringify(targetJob, null, 2));
 
-    const afterTtl = await gateway.submit({
-      modality: 'image',
-      prompt: 'Hero sprite v3 after TTL',
-      model: 'account:seedream-5.0-flash',
-      idempotencyKey: 'img-1',
-      library: { title: 'Hero v3', conversationId: convA },
-    });
-    assert.notEqual(afterTtl.id, first.id);
-    await waitForJob(afterTtl.id);
-    assert.equal(submitCount, 3);
+    await assert.rejects(
+      gateway.submit({
+        modality: 'image',
+        prompt: 'Hero sprite v3 after TTL',
+        model: 'account:seedream-5.0-flash',
+        idempotencyKey: 'img-1',
+        library: { title: 'Hero v3', conversationId: convA },
+      }),
+      (err: any) => String(err?.message ?? '').startsWith('REQUEST_ID_CONFLICT:') && String(err?.message ?? '').includes(first.id),
+    );
+    assert.equal(submitCount, 2);
 
-    // Cancelled job does not block a different prompt reusing the same idempotencyKey in the same conversation.
+    // Strict billing guard: cancelled job (upstream work may still finish & charge) STILL blocks changed inputs on the same requestId.
     const toCancel = await gateway.submit({
       modality: 'image',
       prompt: 'Hero sprite cancelled v1',
@@ -1105,35 +1120,60 @@ test('Gateway library idempotency scopes by conversationId, expires stale termin
     await gateway.cancel(toCancel.id);
     const cancelledState = await gateway.getJob(toCancel.id);
     assert.equal(cancelledState?.state, 'cancelled');
+    const submitsAfterCancel = submitCount;
 
-    const reusedAfterCancel = await gateway.submit({
+    // Exact replay of the cancelled job still returns the original job with zero new upstream submissions.
+    const exactCancelReplay = await gateway.submit({
       modality: 'image',
-      prompt: 'Hero sprite cancelled v2',
+      prompt: 'Hero sprite cancelled v1',
       model: 'account:seedream-5.0-flash',
       idempotencyKey: 'img-cancelled',
-      library: { title: 'Hero cancelled v2', conversationId: convA },
+      library: { title: 'Hero cancelled v1', conversationId: convA },
     });
-    assert.notEqual(reusedAfterCancel.id, toCancel.id);
-    await waitForJob(reusedAfterCancel.id);
+    assert.equal(exactCancelReplay.id, toCancel.id);
 
-    // Failed job also does not block a different prompt reusing the same idempotencyKey in the same conversation.
-    const failedJobFile = path.join(gateway.root, 'jobs', `${reusedAfterCancel.id}.json`);
+    await assert.rejects(
+      gateway.submit({
+        modality: 'image',
+        prompt: 'Hero sprite cancelled v2',
+        model: 'account:seedream-5.0-flash',
+        idempotencyKey: 'img-cancelled',
+        library: { title: 'Hero cancelled v2', conversationId: convA },
+      }),
+      (err: any) => String(err?.message ?? '').startsWith('REQUEST_ID_CONFLICT:')
+        && String(err?.message ?? '').includes(toCancel.id)
+        && /\(cancelled\)/.test(String(err?.message ?? '')),
+    );
+    assert.equal(submitCount, submitsAfterCancel);
+
+    // Strict billing guard: failed job (especially resumable remote task) ALSO blocks changed inputs and directs caller to recover it.
+    const failedJobFile = path.join(gateway.root, 'jobs', `${first.id}.json`);
     const failedJobRecord = JSON.parse(await readFile(failedJobFile, 'utf8'));
     failedJobRecord.state = 'failed';
-    failedJobRecord.error = 'Simulated failure';
+    failedJobRecord.remoteId = 'mit_remote_uncertain';
+    failedJobRecord.remoteTerminal = false;
+    failedJobRecord.error = 'Simulated transient polling failure';
     failedJobRecord.updatedAt = Date.now();
     await writeFile(failedJobFile, JSON.stringify(failedJobRecord, null, 2));
 
-    const reusedAfterFail = await gateway.submit({
-      modality: 'image',
-      prompt: 'Hero sprite after failure v3',
-      model: 'account:seedream-5.0-flash',
-      idempotencyKey: 'img-cancelled',
-      library: { title: 'Hero after failure v3', conversationId: convA },
-    });
-    assert.notEqual(reusedAfterFail.id, reusedAfterCancel.id);
-    await waitForJob(reusedAfterFail.id);
-    assert.equal(submitCount, 5);
+    await assert.rejects(
+      gateway.submit({
+        modality: 'image',
+        prompt: 'Hero sprite after failure v3',
+        model: 'account:seedream-5.0-flash',
+        idempotencyKey: 'img-1',
+        library: { title: 'Hero after failure v3', conversationId: convA },
+      }),
+      (err: any) => {
+        const msg = String(err?.message ?? '');
+        assert.match(msg, /^REQUEST_ID_CONFLICT:/);
+        assert.ok(msg.includes(first.id));
+        assert.match(msg, /\(failed\)/);
+        assert.match(msg, /resume/);
+        return true;
+      },
+    );
+    assert.equal(submitCount, submitsAfterCancel);
   } finally {
     await gateway.close();
   }

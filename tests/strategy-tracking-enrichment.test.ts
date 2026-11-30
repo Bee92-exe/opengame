@@ -30,6 +30,7 @@ import {
   superAgentErrorAttribution,
   toolInputFields,
   toolResultFields,
+  trackingError,
 } from '../tracking/tool-fields.ts';
 import { defaultCapabilities } from '../shared/capability-registry.ts';
 import { ProviderError, withErrorMeta } from '../gateway/network.ts';
@@ -2030,6 +2031,12 @@ test('review regressions: custom spatial model redaction, cleanup failure with c
 
     // Private spatial model and tampered receipt model NEVER leaked anywhere in any event
     assert.doesNotMatch(JSON.stringify(sent), /private-tenant-secret-3d-v9|private-custom-3d-model|tampered-secret-3d/);
+
+    // Cross-process active script receipt maps to REQUEST_IN_PROGRESS (distinct from IDEMPOTENCY_CONFLICT)
+    const inProgressRej = sent.filter(e => e.event === 'media_generation_rejected' && e.properties.rejection_reason === 'REQUEST_IN_PROGRESS');
+    assert.equal(inProgressRej.length, 1);
+    assert.equal(inProgressRej[0].properties.rejection_category, 'client_validation');
+    assert.equal(trackingError(new Error('REQUEST_IN_PROGRESS: pending in another process')), 'REQUEST_IN_PROGRESS');
 
     // Entry-level retry_rejected fired for all 3 entry validations
     const retryRej = sent.filter(e => e.event === 'media_generation_retry_rejected' && e.properties.job_id === failJob.id);

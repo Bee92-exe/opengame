@@ -937,22 +937,16 @@ export class ModelGateway {
           ? jobs.filter(j => j.idempotencyKey === input.idempotencyKey && inIdempotencyScope(j))
           : [];
         const exactMatch = matchingKeyJobs.find(j => j.requestHash === requestHash);
-        const nowMs = Date.now();
-        const IDEMPOTENCY_CONFLICT_TTL_MS = 60 * 60_000;
-        const recentConflict = exactMatch
-          ? undefined
-          : matchingKeyJobs.find(j => {
-            if (j.state === 'queued' || j.state === 'running') return true;
-            // Failed or cancelled jobs have no completed output to protect from a different request.
-            if (j.state === 'failed' || j.state === 'cancelled') return false;
-            const refTime = Number(j.updatedAt || j.createdAt || 0);
-            return refTime > 0 ? (nowMs - refTime) < IDEMPOTENCY_CONFLICT_TTL_MS : true;
-          });
-        if (recentConflict) {
+        const conflict = exactMatch ? undefined : matchingKeyJobs[0];
+        if (conflict) {
+          const canRecover = conflict.savePending === true || resumableJob(conflict);
+          const recoveryHint = canRecover
+            ? `Recover job ${conflict.id} (${conflict.state}) with openmotion_job_manage (${conflict.savePending ? 'retry_save' : 'resume'}) or inspect it with status; only use a new unique requestId for a deliberately new generation.`
+            : `Check job ${conflict.id} (${conflict.state}) with openmotion_job_manage status if retrying; use a new unique requestId (e.g. a fresh UUID) for a different prompt, edit, or variant.`;
           failSubmit(
             'IDEMPOTENCY_CONFLICT',
             'client_validation',
-            'Idempotency key (requestId) was already used for another request; generate a new unique requestId (e.g. a fresh UUID) for a different prompt or edit, and only reuse a requestId when retrying the identical request.',
+            `REQUEST_ID_CONFLICT: requestId "${input.idempotencyKey}" already belongs to job ${conflict.id} (${conflict.state}) with different inputs. ${recoveryHint}`,
           );
         }
         const previous = exactMatch;
