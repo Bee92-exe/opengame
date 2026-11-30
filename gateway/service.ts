@@ -916,6 +916,9 @@ export class ModelGateway {
       if (model && input.mode) { model = { ...model, mode: input.mode }; resolvedModel = model; }
       const projectId = input.library ? undefined : input.projectId ?? this.store.projectCatalog().activeId;
       const requestHash = hash(JSON.stringify({ projectId, library: input.library, model: input.model ?? null, modality: input.modality, prompt: input.prompt, parameters: params, mode: input.mode, usage: input.usage, ...(input.referenceAsset ? { referenceAsset: input.referenceAsset } : {}) }));
+      // Probe local ffmpeg/ffprobe readiness off the store lock critical path;
+      // only enforced for genuinely new jobs (after exact replay and input validation).
+      const runtimeCheck = requireLibraryMediaRuntime().then(() => undefined, error => error);
       return await this.store.lock(async () => {
         if (!input.library) {
           if (!this.store.projectCatalog().projects.some(p => p.id === projectId)) failSubmit('PROJECT_NOT_FOUND', 'project_missing', 'Project not found');
@@ -1016,6 +1019,11 @@ export class ModelGateway {
           try { existingAsset = await library.get(input.library.assetId); }
           catch (error) { rejection = { reason: 'LIBRARY_INVALID', category: 'client_validation' }; throw error; }
           if (existingAsset.modality !== input.modality) failSubmit('LIBRARY_INVALID', 'client_validation', 'Asset versions must have the same media type');
+        }
+        const runtimeError = await runtimeCheck;
+        if (runtimeError) {
+          rejection = { reason: 'NATIVE_RUNTIME_MISSING', category: 'runtime_unavailable' };
+          throw runtimeError;
         }
         const activeQueueDepth = jobs.filter(j => j.state === 'queued' || j.state === 'running').length;
         const queueLimit = this.maxQueueDepth();

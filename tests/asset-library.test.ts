@@ -15,6 +15,8 @@ import { AssetConversations, type AssetAgentRpc } from '../gateway/asset-chat.ts
 import { Phase1Service } from '../phase1.ts';
 import { assetDownloadUrl } from '../shared/asset-library.ts';
 import { mediaFilename } from '../shared/render-name.ts';
+import { createTracker, type PendingEvent } from '../tracking/core.ts';
+import { omEvents } from '../tracking/events.ts';
 
 async function image(dir: string, name = 'image.png', color = 'red') {
   const file = path.join(dir, name);
@@ -33,22 +35,52 @@ test('media download names preserve Unicode and keep version suffixes within por
   assert.ok(Buffer.byteLength(longName, 'utf8') < 255);
 });
 
-test('missing media tools reject library generation before invoking the model and preserve idempotency', () => fixture(async store => {
+test('missing media tools reject generation pre-queue without creating jobs, allow retry once restored, and preserve exact replays during outages', () => fixture(async store => {
   const original = process.env.HYPERFRAMES_FFPROBE_PATH;
   process.env.HYPERFRAMES_FFPROBE_PATH = path.join(store.directory, 'missing-ffprobe');
   let calls = 0;
-  const gateway = new ModelGateway(store, { detect: agents, codex: async () => { calls++; return Buffer.alloc(0); } });
+  const events: PendingEvent[] = [];
+  const tracking = createTracker({
+    registry: omEvents,
+    entrypoint: 'mcp',
+    enabled: true,
+    flushIntervalMs: 0,
+    send: async batch => { events.push(...batch); return 'accepted'; },
+  });
+  const gateway = new ModelGateway(store, { tracking, detect: agents, codex: async () => { calls++; return Buffer.alloc(0); } });
   try {
     const input = { modality: 'image' as const, model: 'codex:image-generation', prompt: 'A lake', library: {}, idempotencyKey: 'missing-media' };
+    // 1) Missing ffprobe rejects pre-queue as NATIVE_RUNTIME_MISSING with 0 jobs and 0 model calls.
+    await assert.rejects(() => gateway.submit(input), /ASSET_MEDIA_RUNTIME_NOT_READY.*ffprobe/);
+    assert.equal((await gateway.listJobs()).length, 0);
+    assert.equal(calls, 0);
+    assert.equal((await new AssetLibrary(store).list()).total, 0);
+
+    while (tracking.pending() > 0) await tracking.flush();
+    assert.equal(events.filter(e => e.event === 'media_generation_requested').length, 1);
+    assert.equal(events.filter(e => e.event === 'media_generation_submitted').length, 0);
+    const rejected = events.filter(e => e.event === 'media_generation_rejected');
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].properties.rejection_reason, 'NATIVE_RUNTIME_MISSING');
+    assert.equal(rejected[0].properties.rejection_category, 'runtime_unavailable');
+
+    // 2) After restoring ffprobe, retrying with the exact same idempotencyKey succeeds (no stale negative cache, no consumed key).
+    if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
     const job = await gateway.submit(input);
-    await gateway.tick(); await Promise.all([...gateway.active.values()].map(task => task.done));
-    const failed = await gateway.getJob(job.id);
-    assert.equal(failed.state, 'failed'); assert.match(failed.error!, /ASSET_MEDIA_RUNTIME_NOT_READY.*ffprobe/);
-    assert.equal(calls, 0); assert.equal((await new AssetLibrary(store).list()).total, 0);
-    assert.equal((await gateway.submit(input)).id, job.id);
-    await gateway.tick(); assert.equal(calls, 0);
+    assert.equal(job.state, 'queued');
+    assert.equal((await gateway.listJobs()).length, 1);
+
+    // 3) Even if ffprobe later becomes unavailable again, an exact replay of the existing job still resolves cleanly.
+    process.env.HYPERFRAMES_FFPROBE_PATH = path.join(store.directory, 'missing-ffprobe');
+    const replayed = await gateway.submit(input);
+    assert.equal(replayed.id, job.id);
+    while (tracking.pending() > 0) await tracking.flush();
+    assert.equal(events.filter(e => e.event === 'media_generation_replayed').length, 1);
+    assert.equal(events.filter(e => e.event === 'media_generation_rejected').length, 1);
+    assert.equal(calls, 0);
   } finally {
     await gateway.close();
+    tracking.close();
     if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
   }
 }, false));

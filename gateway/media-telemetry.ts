@@ -425,7 +425,12 @@ export function classifyRejectionError(error: unknown): {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   const lower = message.toLowerCase();
 
-  if (code === 'NATIVE_RUNTIME_NOT_READY' || message.startsWith('NATIVE_RUNTIME_NOT_READY:') || lower.includes('native runtime')) {
+  if (
+    code === 'NATIVE_RUNTIME_NOT_READY'
+    || message.startsWith('NATIVE_RUNTIME_NOT_READY:')
+    || message.startsWith('ASSET_MEDIA_RUNTIME_NOT_READY:')
+    || lower.includes('native runtime')
+  ) {
     return { reason: 'NATIVE_RUNTIME_MISSING', category: 'runtime_unavailable' };
   }
   if (code === 'OPTIONS_INVALID') {
