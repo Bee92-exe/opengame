@@ -529,6 +529,82 @@ exec ${JSON.stringify(realFfprobe)} "$@"
     assert.equal(sentRequests.length, 1);
     assert.equal(sentRequests[0].url, 'https://seventh-tts.example.test/v1/models');
     assert.equal(sentRequests[0].auth, 'Bearer sk-seventh-secret');
+
+    // OpenDesign reference upload pre-POST guard (Codex R7 P2): rotating or disabling opendesign after
+    // run()'s initial dispatch lock and before uploadAttempt() issues POST /uploads MUST abort inside
+    // uploadAttempt()'s progress('uploading') with zero outbound upload/submit requests.
+    let cloudUploadCalls = 0;
+    const cloudGateway = new ModelGateway(store, {
+      detect: async () => [],
+      fetcher: (async (input: string | URL) => {
+        const url = String(input);
+        if (/\/api\/v1\/media\/models(?:\?|$)/.test(url)) {
+          return Response.json({
+            models: [{
+              model: 'cloud-edit',
+              kind: 'image',
+              capabilities: { edits: true, max_input_images: 1 },
+            }],
+          });
+        }
+        if (url.includes('/api/v1/media/uploads') || url.includes('/api/v1/media/images')) {
+          cloudUploadCalls++;
+        }
+        return Response.json({ error: 'must not reach upload or submit' }, { status: 500 });
+      }) as typeof fetch,
+    });
+    try {
+      await cloudGateway.configureProvider('opendesign', {
+        baseUrl: 'https://cloud-upload-guard.example.test',
+        apiKey: 'sk-cloud-before',
+        enabled: true,
+      });
+      await cloudGateway.ensureCloudCatalogFresh(true);
+      const refPath = await image(store.directory, 'cloud-ref.png', 'green');
+      const refAsset = await new AssetLibrary(store).importFile(refPath, { requestId: 'cloud-ref-upload', name: 'Ref' });
+      const cloudJob = await cloudGateway.submit({
+        modality: 'image',
+        model: 'opendesign:cloud-edit',
+        prompt: 'Edit with reference',
+        idempotencyKey: 'cloud-upload-rotate-guard',
+        library: { references: [{ assetId: refAsset.id, versionId: refAsset.currentVersionId }] },
+      });
+      let sawCloudDispatchCheck = false;
+      let rotatedBeforeUpload = false;
+      const origGatewayConfig = cloudGateway.connections.gatewayConfig.bind(cloudGateway.connections);
+      const origCloudLock = store.lock.bind(store);
+      cloudGateway.connections.gatewayConfig = async () => {
+        sawCloudDispatchCheck = true;
+        return origGatewayConfig();
+      };
+      store.lock = (async <T>(fn: () => Promise<T>): Promise<T> => {
+        const prev = sawCloudDispatchCheck;
+        sawCloudDispatchCheck = false;
+        const result = await origCloudLock(fn);
+        if (sawCloudDispatchCheck && !rotatedBeforeUpload) {
+          rotatedBeforeUpload = true;
+          cloudGateway.connections.gatewayConfig = origGatewayConfig;
+          store.lock = origCloudLock;
+          await cloudGateway.configureProvider('opendesign', { apiKey: 'sk-cloud-rotated' });
+        }
+        sawCloudDispatchCheck ||= prev;
+        return result;
+      }) as typeof store.lock;
+      try {
+        await cloudGateway.tick();
+        await Promise.all([...cloudGateway.active.values()].map(task => task.done));
+      } finally {
+        cloudGateway.connections.gatewayConfig = origGatewayConfig;
+        store.lock = origCloudLock;
+      }
+      assert.equal(rotatedBeforeUpload, true);
+      const failedCloud = await cloudGateway.getJob(cloudJob.id);
+      assert.equal(failedCloud.state, 'failed');
+      assert.match(failedCloud.error!, /Provider or model configuration changed/);
+      assert.equal(cloudUploadCalls, 0);
+    } finally {
+      await cloudGateway.close();
+    }
   } finally {
     await writeFile(gate, 'go').catch(() => {});
     await gateway.close();
