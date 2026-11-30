@@ -729,6 +729,17 @@ export async function preflightAssetCapabilityGenerate(
   return { capability: cap, options, model: chosen };
 }
 
+function withOptionsInvalidCode<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof Error && !('code' in error && (error as { code?: unknown }).code)) {
+      (error as Error & { code?: string }).code = 'OPTIONS_INVALID';
+    }
+    throw error;
+  }
+}
+
 export async function capabilityRun(
   store: WorkspaceStore,
   args: any,
@@ -1414,13 +1425,18 @@ export async function capabilityRun(
         videoPresetParams[audioField?.key ?? 'generate_audio'] = true;
       }
       const mergedParameters = buildCapabilityParameters(cap, options, { ...videoPresetParams, ...(args.parameters ?? {}) });
-      const resolvedParameters = resolveGenerationParameters(resolvedModel, mergedParameters, references.length > 0);
-      validateGenerationOptions(resolvedModel, resolvedParameters, references.length > 0);
+      const resolvedParameters = withOptionsInvalidCode(() => {
+        const resolved = resolveGenerationParameters(resolvedModel, mergedParameters, references.length > 0);
+        validateGenerationOptions(resolvedModel, resolved, references.length > 0, resolvedModel.generationOptions);
+        return resolved;
+      });
       const effectivePrompt =
         cap.executor.kind === 'dedicated-model'
           ? rawPrompt.trim() || cap.title
           : buildCapabilityPrompt(cap.id, rawPrompt, options, catalog);
-      assertOpenDesignMediaRequestParameters(resolvedModel, resolvedParameters, effectivePrompt);
+      withOptionsInvalidCode(() => {
+        assertOpenDesignMediaRequestParameters(resolvedModel, resolvedParameters, effectivePrompt);
+      });
       if (resolvedModel.provider === 'opendesign' && references.length > 0 && resolvedParameters.images !== undefined) {
         throw new Error('Choose pinned references or parameters.images for Cloud input');
       }
@@ -1519,9 +1535,12 @@ export async function capabilityRun(
       const rawParams = args.parameters && typeof args.parameters === 'object' && !Array.isArray(args.parameters)
         ? args.parameters as Record<string, unknown>
         : {};
-      const resolvedParameters = resolveGenerationParameters(resolvedModel, rawParams, rawRefs.length > 0);
-      validateGenerationOptions(resolvedModel, resolvedParameters, rawRefs.length > 0);
-      assertOpenDesignMediaRequestParameters(resolvedModel, resolvedParameters, args.prompt);
+      const resolvedParameters = withOptionsInvalidCode(() => {
+        const resolved = resolveGenerationParameters(resolvedModel, rawParams, rawRefs.length > 0);
+        validateGenerationOptions(resolvedModel, resolved, rawRefs.length > 0, resolvedModel.generationOptions);
+        assertOpenDesignMediaRequestParameters(resolvedModel, resolved, args.prompt);
+        return resolved;
+      });
       const referenceLimit = modelReferenceLimit(resolvedModel);
       if (rawRefs.length && resolvedModel.provider === 'opendesign' && resolvedModel.modality === 'image' && resolvedModel.supportsImageReference === undefined) {
         throw new Error('Image editing capability is unknown. Sync Cloud models before using references.');

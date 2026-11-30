@@ -428,6 +428,9 @@ export function classifyRejectionError(error: unknown): {
   if (code === 'NATIVE_RUNTIME_NOT_READY' || message.startsWith('NATIVE_RUNTIME_NOT_READY:') || lower.includes('native runtime')) {
     return { reason: 'NATIVE_RUNTIME_MISSING', category: 'runtime_unavailable' };
   }
+  if (code === 'OPTIONS_INVALID') {
+    return { reason: 'OPTIONS_INVALID', category: 'client_validation' };
+  }
   if (message.startsWith('CAPABILITY_NOT_FOUND:')) return { reason: 'CAPABILITY_NOT_FOUND', category: 'client_validation' };
   if (message.startsWith('CAPABILITY_COMING_SOON:')) return { reason: 'CAPABILITY_COMING_SOON', category: 'provider_unavailable' };
   if (message.startsWith('CAPABILITY_DEPRECATED:')) return { reason: 'CAPABILITY_DEPRECATED', category: 'client_validation' };

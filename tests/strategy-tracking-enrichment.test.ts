@@ -2478,3 +2478,155 @@ test('Multimodal failure attribution blind spots: AMR upstream codes, CONTENT_BL
   await gateway.close();
   tracking.close();
 }, false));
+
+test('Fix C + Fix E: capability_run option validation tags OPTIONS_INVALID and compatible audio enforces voice pre-queue with typed adapter backstop', () => fixture(async store => {
+  const { compatibleProvider } = await import('../gateway/compatible.ts');
+  const events: PendingEvent[] = [];
+  const tracking = createTracker({
+    registry: omEvents,
+    entrypoint: 'mcp',
+    enabled: true,
+    flushIntervalMs: 0,
+    send: async batch => { events.push(...batch); return 'accepted'; },
+  });
+  let providerCalls = 0;
+  const gateway = gatewayFor(store, tracking);
+  gateway.options.detect = async () => [];
+  gateway.options.fetcher = (async (input: string | URL) => {
+    providerCalls += 1;
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.endsWith('/audio/speech')) {
+      return new Response(Buffer.from('ID3mockmp3'), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const providerId = await gateway.connections.configure(null, {
+    label: 'Custom TTS',
+    protocol: 'openai',
+    baseUrl: 'https://tts.example.test/v1',
+    apiKey: 'sk-test-tts',
+    enabled: true,
+  });
+  await gateway.connections.saveModel(providerId, {
+    modelId: 'tts-1',
+    label: 'Custom TTS 1',
+    kind: 'audio',
+  });
+  await gateway.connections.saveModel(providerId, {
+    modelId: 'tts-default',
+    label: 'Custom TTS Default',
+    kind: 'audio',
+    defaults: { voice: 'alloy' },
+  });
+  const ttsModelKey = `${providerId}:tts-1`;
+  const ttsDefaultKey = `${providerId}:tts-default`;
+
+  try {
+    // 1) Missing voice via ModelGateway.submit rejects pre-queue as OPTIONS_INVALID with 0 jobs and 0 provider calls
+    await assert.rejects(() => gateway.submit({
+      modality: 'audio',
+      model: ttsModelKey,
+      mode: 'text-to-speech',
+      prompt: 'Hello world',
+      idempotencyKey: 'compat-audio-no-voice',
+      library: {},
+    }, undefined, { entrySurface: 'studio' }), /Voice ID is required/);
+    assert.equal((await gateway.listJobs()).length, 0);
+    assert.equal(providerCalls, 0);
+
+    // 2) Missing voice via capabilityRun (dryRun + live) throws error.code = 'OPTIONS_INVALID'; dryRun emits 0 telemetry, live records OPTIONS_INVALID
+    while (tracking.pending() > 0) await tracking.flush();
+    const countBeforeDryRun = events.length;
+    await assert.rejects(() => capabilityRun(store, {
+      action: 'run',
+      capabilityId: 'speech',
+      model: ttsModelKey,
+      requestId: 'compat-cap-dryrun',
+      prompt: 'Dry run speech',
+      dryRun: true,
+    }, tracking, 'mcp'), (err: any) => err?.code === 'OPTIONS_INVALID' && /Voice ID is required/.test(String(err?.message)));
+    while (tracking.pending() > 0) await tracking.flush();
+    assert.equal(events.length, countBeforeDryRun, 'dryRun must emit zero telemetry');
+
+    await assert.rejects(() => capabilityRun(store, {
+      action: 'run',
+      capabilityId: 'speech',
+      model: ttsModelKey,
+      requestId: 'compat-cap-live',
+      prompt: 'Live speech without voice',
+    }, tracking, 'mcp'), (err: any) => err?.code === 'OPTIONS_INVALID' && /Voice ID is required/.test(String(err?.message)));
+    assert.equal((await gateway.listJobs()).length, 0);
+    assert.equal(providerCalls, 0);
+
+    // 3) Blank override over saved default rejects pre-queue as OPTIONS_INVALID
+    await assert.rejects(() => gateway.submit({
+      modality: 'audio',
+      model: ttsDefaultKey,
+      mode: 'text-to-speech',
+      prompt: 'Blank override',
+      parameters: { voice: '   ' },
+      idempotencyKey: 'compat-blank-override',
+      library: {},
+    }, undefined, { entrySurface: 'studio' }), /Invalid Voice ID: voice/);
+    assert.equal((await gateway.listJobs()).length, 0);
+
+    // 4) Saved default voice & explicit voice both pass admission cleanly
+    const jobWithDefault = await gateway.submit({
+      modality: 'audio',
+      model: ttsDefaultKey,
+      mode: 'text-to-speech',
+      prompt: 'Uses saved default',
+      idempotencyKey: 'compat-saved-default',
+      library: {},
+    }, undefined, { entrySurface: 'studio' });
+    assert.equal(jobWithDefault.state, 'queued');
+
+    const jobWithExplicit = await gateway.submit({
+      modality: 'audio',
+      model: ttsModelKey,
+      mode: 'text-to-speech',
+      prompt: 'Uses explicit voice',
+      parameters: { voice: 'nova' },
+      idempotencyKey: 'compat-explicit-voice',
+      library: {},
+    }, undefined, { entrySurface: 'studio' });
+    assert.equal(jobWithExplicit.state, 'queued');
+
+    // 5) Legacy persisted job backstop in compatibleProvider throws typed invalid_request BEFORE progress('submitting')
+    const progressPhases: string[] = [];
+    let legacyErr: unknown;
+    try {
+      await compatibleProvider.generate({
+        id: 'legacy-audio-job',
+        modality: 'audio',
+        prompt: 'Legacy queued audio',
+        model: { id: ttsModelKey, provider: providerId, modelId: 'tts-1', label: 'Custom TTS 1', modality: 'audio', mode: 'text-to-speech', source: 'custom' },
+        parameters: {},
+      } as any, {
+        key: 'sk-test-tts',
+        baseUrl: 'https://tts.example.test/v1',
+        fetcher: gateway.options.fetcher!,
+        signal: new AbortController().signal,
+        progress: async phase => { progressPhases.push(phase); },
+      });
+    } catch (err) {
+      legacyErr = err;
+    }
+    assert.ok(legacyErr instanceof Error);
+    assert.match(legacyErr.message, /Choose a voice in parameters\.voice/);
+    assert.deepEqual(progressPhases, [], 'voice check must run before progress("submitting")');
+    assert.equal(mediaGenerationError(legacyErr, 'precheck'), 'INVALID_REQUEST');
+    assert.equal(mediaGenerationErrorCategory('INVALID_REQUEST', 'byok_custom', legacyErr), 'client_validation');
+
+    while (tracking.pending() > 0) await tracking.flush();
+    const rejectedEvents = events.filter(e => e.event === 'media_generation_rejected');
+    assert.equal(rejectedEvents.length, 3);
+    assert.ok(rejectedEvents.every(e => e.properties.rejection_reason === 'OPTIONS_INVALID'));
+    assert.ok(rejectedEvents.every(e => e.properties.rejection_category === 'client_validation'));
+    assert.equal(events.filter(e => e.event === 'media_generation_submitted').length, 2);
+  } finally {
+    await gateway.close();
+    tracking.close();
+  }
+}, false));
