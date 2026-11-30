@@ -66,8 +66,7 @@ import { discoverOpenDesign3d, discoverOpenDesignSpatial, discoverOpenDesignWorl
 import { gatewayFor } from './service.ts';
 import { transcriptOperation } from './transcript-operations.ts';
 import { transcriptsFor } from './transcription.ts';
-import { requireNativeRuntime } from '../scripts/npm-runtime.mjs';
-import { pluginRoot } from '../hyperframes.ts';
+import { DEFAULT_MEDIA_RUNTIME_WAIT_MS, requireLibraryMediaRuntime } from './asset-probe.ts';
 
 export type { CapabilityScriptContext, CapabilityScriptHandler, CapabilityScriptOutput };
 
@@ -964,7 +963,6 @@ export async function capabilityRun(
         const workspaceLock = store.workspaceStore ?? store;
 
         try {
-          await requireNativeRuntime(pluginRoot, 'media');
           await library.validateGeneration({
             assetId: args.assetId,
             title: args.name,
@@ -1086,6 +1084,9 @@ export async function capabilityRun(
 
         scriptJobId = reservation.jobId;
         try {
+          await requireLibraryMediaRuntime({
+            waitForPreparationMs: gateway.options.mediaRuntimeWaitMs ?? DEFAULT_MEDIA_RUNTIME_WAIT_MS,
+          });
           const resolvedRefs = await Promise.all(
             references.map(async ref => {
               const item = await library.resolve(ref);
@@ -1445,7 +1446,6 @@ export async function capabilityRun(
         };
       }
 
-      await requireNativeRuntime(pluginRoot, 'media');
       telemetryOwned = true;
       const job = await gateway.submit({
         modality: cap.modality,
@@ -1555,7 +1555,6 @@ export async function capabilityRun(
         quote,
       };
     }
-    await requireNativeRuntime(pluginRoot, 'media');
     telemetryOwned = true;
     const job = await gateway.submit({
       modality: rawModality,

@@ -16,7 +16,7 @@ import { compatibleProvider } from './compatible.ts';
 import { OpenDesignAccount } from './account.ts';
 import { accountMediaState } from './account-media.ts';
 import { AssetLibrary } from './asset-library.ts';
-import { requireLibraryMediaRuntime } from './asset-probe.ts';
+import { DEFAULT_MEDIA_RUNTIME_WAIT_MS, requireLibraryMediaRuntime } from './asset-probe.ts';
 import { assertOpenDesignMediaRequestParameters, generationOptions, resolveGenerationParameters, validateGenerationOptions } from '../shared/generation-options.ts';
 import { loadRegistry, toOpenMotionGenerationOptions } from '../packages/multimodal-models/src/query.ts';
 import { audioAssetTitle, classifyAudioKind } from '../shared/audio-kind.ts';
@@ -90,7 +90,7 @@ type Options = {
   pollMs?: number; maxConcurrentJobs?: number; maxQueueDepth?: number;
   rateLimitBackoffMs?: number; maxBusyRequeues?: number;
   agentProbeGraceMs?: number; agentNegativeCacheTtlMs?: number;
-  cloudCatalogTtlMs?: number;
+  cloudCatalogTtlMs?: number; mediaRuntimeWaitMs?: number;
 };
 // 4 keeps OpenDesign Cloud/account batches 2x faster than the previous cap of 2 while staying below Cloud's 5-concurrent per-tier limit.
 // Other providers (local Codex CLI and BYOK APIs without verified higher concurrency limits) remain capped at 2.
@@ -1510,21 +1510,31 @@ export class ModelGateway {
       let files = retained ? await this.savedOutputs(job) : null;
       if (!files) {
         stages.setActiveStage('precheck');
-        if (job.projectId && !this.store.projectCatalog().projects.some(project => project.id === job.projectId)) throw new Error('Project not found');
-        const provider = (await this.status()).providers.find(p => p.id === job.model.provider);
-        let providerAvailable = Boolean(provider?.available);
-        // For Codex jobs specifically, if status() returned a stale negative cache hit,
-        // wait for a fresh probe once so a just-completed login is picked up without stalling other providers.
-        if (!providerAvailable && job.model.provider === 'codex' && provider?.enabled !== false) {
-          const freshCodex = (await this.agents(false)).find(agent => agent.id === 'codex');
-          providerAvailable = Boolean(freshCodex?.available);
-        }
-        if (!providerAvailable) {
-          if (job.model.provider === 'account') {
-            throw new Error('OpenDesign account sign-in was rejected or signed out; sign in again');
+        const assertProviderAvailable = async () => {
+          if (job.projectId && !this.store.projectCatalog().projects.some(project => project.id === job.projectId)) throw new Error('Project not found');
+          const provider = (await this.status()).providers.find(p => p.id === job.model.provider);
+          let providerAvailable = Boolean(provider?.available);
+          // For Codex jobs specifically, if status() returned a stale negative cache hit,
+          // wait for a fresh probe once so a just-completed login is picked up without stalling other providers.
+          if (!providerAvailable && job.model.provider === 'codex' && provider?.enabled !== false) {
+            const freshCodex = (await this.agents(false)).find(agent => agent.id === 'codex');
+            providerAvailable = Boolean(freshCodex?.available);
           }
-          throw new Error('Provider is no longer available');
-        }
+          if (!providerAvailable) {
+            if (job.model.provider === 'account') {
+              throw new Error('OpenDesign account sign-in was rejected or signed out; sign in again');
+            }
+            throw new Error('Provider is no longer available');
+          }
+        };
+        await assertProviderAvailable();
+        await requireLibraryMediaRuntime({
+          signal: controller.signal,
+          waitForPreparationMs: this.options.mediaRuntimeWaitMs ?? DEFAULT_MEDIA_RUNTIME_WAIT_MS,
+        });
+        controller.signal.throwIfAborted();
+        // Always re-verify provider availability right at the submission boundary (closes wait-window disable races).
+        await assertProviderAvailable();
         if (job.model.provider === 'opendesign') {
           // Read key, origin, and identity in one atomic lock snapshot so key rotation between reads can never evict the wrong catalog.
           const snapshot = await this.store.lock(() => this.cloudContext());
@@ -1537,7 +1547,7 @@ export class ModelGateway {
         }
         if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider) && job.providerOrigin !== await this.connections.baseUrl(job.model.provider)) throw new Error('Provider API origin changed; the queued task was not submitted');
         if (job.model.provider !== 'account' && !isGatewayProvider(job.model.provider) && (job.providerRevision !== await this.connections.identity(job.model.provider) || !(await this.connections.mediaModels()).some(model => model.id === job.model.id))) throw new Error('Provider or model configuration changed; the queued task was not submitted');
-        await requireLibraryMediaRuntime();
+        controller.signal.throwIfAborted();
         await mkdir(dir, { recursive: true, mode: 0o700 });
         let buffers: Buffer[];
         const inputs = (job.references ?? (job.reference ? [job.reference] : [])).map((item, index) => ({ file: path.join(dir, referenceFile(index, item.mimeType)), mimeType: item.mimeType, bytes: item.bytes }));
