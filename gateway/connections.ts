@@ -9,7 +9,7 @@ import type { WorkspaceStore } from '../workspace.ts';
 import { apiJson, providerOrigin, publicProviderFetch, type Fetcher } from './network.ts';
 import { readSettings, writeSettings } from './settings-storage.ts';
 
-type SavedConnection = { label?: string; protocol?: ProviderProtocol; baseUrl?: string; enabled?: boolean; custom?: boolean; revision?: string };
+type SavedConnection = { label?: string; protocol?: ProviderProtocol; baseUrl?: string; enabled?: boolean; custom?: boolean; revision?: string; keyHash?: string };
 type Config = { providers: Record<string, SavedConnection>; models: DirectoryModel[]; defaults: Partial<Record<ModelKind, string>>; modelOverrides?: Record<string, ModelMetadata & { label?: string }> };
 const emptyConfig = (): Config => ({ providers: {}, models: [], defaults: {} });
 const definitions = providerRegistry.filter(provider => provider.integration === 'compatible');
@@ -44,6 +44,7 @@ export class ProviderConnections {
   private keys() { return readSettings<Record<string, string>>(this.file('connection-secrets.json'), {}); }
   private gatewayKeys() { return readSettings<Record<string, string>>(this.file('secrets.json'), {}); }
   async identity(id: string) { return (await this.config()).providers[id]?.revision; }
+  async keyHash(id: string) { return (await this.config()).providers[id]?.keyHash; }
   async resolveCredential(id: string) {
     const definition = registeredProvider(id);
     if (definition?.integration === 'account' || definition?.integration === 'agent') return { key: '', source: 'none' as const };
@@ -101,8 +102,8 @@ export class ProviderConnections {
       // Never send an old key to an edited origin. An explicit replacement is required.
       const originalUrl = previous.baseUrl ?? definitions.find(provider => provider.id === id)?.baseUrl;
       if (baseUrl && originalUrl && new URL(baseUrl).origin !== new URL(originalUrl).origin && input.apiKey === undefined && keys[providerId]) throw new Error('Enter the API key again when changing the API origin');
-      if (input.apiKey === null) delete keys[providerId];
-      else if (input.apiKey) keys[providerId] = String(input.apiKey).trim();
+      if (input.apiKey === null) { delete keys[providerId]; delete next.keyHash; }
+      else if (input.apiKey) { const trimmed = String(input.apiKey).trim(); keys[providerId] = trimmed; next.keyHash = hash(trimmed); }
       if (input.apiKey !== undefined || baseUrl && baseUrl !== originalUrl || input.protocol && input.protocol !== previous.protocol) next.revision = randomUUID();
       config.providers[providerId] = next;
       await writeSettings(this.file('connection-secrets.json'), keys);

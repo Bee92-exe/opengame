@@ -1425,15 +1425,55 @@ export async function capabilityRun(
         videoPresetParams[audioField?.key ?? 'generate_audio'] = true;
       }
       const mergedParameters = buildCapabilityParameters(cap, options, { ...videoPresetParams, ...(args.parameters ?? {}) });
+      const effectivePrompt =
+        cap.executor.kind === 'dedicated-model'
+          ? rawPrompt.trim() || cap.title
+          : buildCapabilityPrompt(cap.id, rawPrompt, options, catalog);
+      const submitInput = {
+        modality: cap.modality,
+        prompt: effectivePrompt,
+        model: resolvedModel.id,
+        mode: requestedMode ?? resolvedModel.mode,
+        idempotencyKey: args.requestId,
+        parameters: mergedParameters,
+        capabilityId: cap.id,
+        ...(Object.keys(options).length ? { capabilityOptions: options } : {}),
+        library: {
+          assetId: args.assetId,
+          title: args.name,
+          parentVersionId: args.parentVersionId,
+          capabilityId: cap.id,
+          ...(Object.keys(options).length ? { capabilityOptions: options } : {}),
+          references,
+          conversationId: args.conversationId,
+        },
+      };
+      if (!isDryRun && await gateway.findExactReplay(submitInput)) {
+        telemetryOwned = true;
+        const job = await gateway.submit(submitInput, host, { entrySurface });
+        const replayQuote = await estimateCapabilityQuote({
+          store,
+          capability: cap,
+          model: job.model,
+          options,
+          parameters: job.parameters,
+          referenceCount: references.length,
+        });
+        return {
+          capabilityId: cap.id,
+          executorKind: cap.executor.kind,
+          selectedModel: job.model.id,
+          costTier: cap.costTier,
+          quote: replayQuote,
+          job,
+          next: { tool: 'openmotion_job_manage', action: 'status', jobId: job.id },
+        };
+      }
       const resolvedParameters = withOptionsInvalidCode(() => {
         const resolved = resolveGenerationParameters(resolvedModel, mergedParameters, references.length > 0);
         validateGenerationOptions(resolvedModel, resolved, references.length > 0, resolvedModel.generationOptions);
         return resolved;
       });
-      const effectivePrompt =
-        cap.executor.kind === 'dedicated-model'
-          ? rawPrompt.trim() || cap.title
-          : buildCapabilityPrompt(cap.id, rawPrompt, options, catalog);
       withOptionsInvalidCode(() => {
         assertOpenDesignMediaRequestParameters(resolvedModel, resolvedParameters, effectivePrompt);
       });
@@ -1463,25 +1503,7 @@ export async function capabilityRun(
 
       await requireNativeRuntime(pluginRoot, 'media');
       telemetryOwned = true;
-      const job = await gateway.submit({
-        modality: cap.modality,
-        prompt: effectivePrompt,
-        model: resolvedModel.id,
-        mode: requestedMode ?? resolvedModel.mode,
-        idempotencyKey: args.requestId,
-        parameters: mergedParameters,
-        capabilityId: cap.id,
-        ...(Object.keys(options).length ? { capabilityOptions: options } : {}),
-        library: {
-          assetId: args.assetId,
-          title: args.name,
-          parentVersionId: args.parentVersionId,
-          capabilityId: cap.id,
-          ...(Object.keys(options).length ? { capabilityOptions: options } : {}),
-          references,
-          conversationId: args.conversationId,
-        },
-      }, host, { entrySurface });
+      const job = await gateway.submit(submitInput, host, { entrySurface });
       return {
         capabilityId: cap.id,
         executorKind: cap.executor.kind,

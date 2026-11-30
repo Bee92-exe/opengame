@@ -62,6 +62,7 @@ export type GenerationJob = { id: string; projectId?: string; library?: LibraryG
   savePending?: boolean;
   providerOrigin?: string;
   providerRevision?: string;
+  providerKeyHash?: string;
   modality: Modality; prompt: string; model: Model; parameters: Record<string, unknown>;
   capabilityId?: string; capabilityOptions?: Record<string, unknown>;
   usage?: GenerateInput['usage']; idempotencyKey?: string; requestHash: string;

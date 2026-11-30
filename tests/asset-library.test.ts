@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { mkdir, writeFile, readFile, symlink, stat } from 'node:fs/promises';
+import { chmod, mkdir, writeFile, readFile, symlink, stat } from 'node:fs/promises';
 import { fixture } from './fixtures.ts';
 import { transport } from './http.ts';
 import { execute, pluginRoot } from '../hyperframes.ts';
@@ -81,6 +81,292 @@ test('missing media tools reject generation pre-queue without creating jobs, all
   } finally {
     await gateway.close();
     tracking.close();
+    if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
+  }
+}, false));
+
+test('slow media runtime probe does not hold the workspace store lock while waiting on ffmpeg/ffprobe', () => fixture(async store => {
+  if (process.platform === 'win32') return;
+  const original = process.env.HYPERFRAMES_FFPROBE_PATH;
+  const slowProbe = path.join(store.directory, 'slow-ffprobe.sh');
+  await writeFile(slowProbe, '#!/bin/sh\nsleep 0.35\nexit 1\n', { mode: 0o755 });
+  await chmod(slowProbe, 0o755);
+  process.env.HYPERFRAMES_FFPROBE_PATH = slowProbe;
+  const gateway = new ModelGateway(store, { detect: agents, codex: async () => Buffer.alloc(0) });
+  try {
+    const submitPromise = gateway.submit({
+      modality: 'image',
+      model: 'codex:image-generation',
+      prompt: 'Slow probe lock test',
+      library: {},
+      idempotencyKey: 'slow-probe-lock',
+    });
+    // Wait briefly for the probe subprocess to start, then acquire the global store lock.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const lockStart = Date.now();
+    await store.lock(async () => 'unlocked');
+    const lockWaitMs = Date.now() - lockStart;
+    assert.ok(lockWaitMs < 200, `expected store.lock to remain unblocked during slow probe, waited ${lockWaitMs}ms`);
+    await assert.rejects(() => submitPromise, /ASSET_MEDIA_RUNTIME_NOT_READY.*ffprobe/);
+  } finally {
+    await gateway.close();
+    if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
+  }
+}, false));
+
+test('provider edits during a slow media runtime probe never mix stale model defaults with replacement credentials or endpoints', () => fixture(async store => {
+  if (process.platform === 'win32') return;
+  const original = process.env.HYPERFRAMES_FFPROBE_PATH;
+  const realFfprobe = verificationBinaries().ffprobe;
+  const marker = path.join(store.directory, 'probe-started');
+  const gate = path.join(store.directory, 'probe-release');
+  const pausedProbe = path.join(store.directory, 'paused-ffprobe.sh');
+  await writeFile(pausedProbe, `#!/bin/sh
+touch ${JSON.stringify(marker)}
+while [ ! -f ${JSON.stringify(gate)} ]; do sleep 0.02; done
+exec ${JSON.stringify(realFfprobe)} "$@"
+`, { mode: 0o755 });
+  await chmod(pausedProbe, 0o755);
+  process.env.HYPERFRAMES_FFPROBE_PATH = pausedProbe;
+
+  const sentRequests: Array<{ url: string; auth: string | null; body: any }> = [];
+  const gateway = new ModelGateway(store, {
+    detect: async () => [],
+    fetcher: (async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      const auth = new Headers(init.headers).get('authorization');
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      sentRequests.push({ url, auth, body });
+      return new Response(Buffer.from('ID3mock'), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+    }) as typeof fetch,
+  });
+
+  try {
+    const providerId = await gateway.connections.configure(null, {
+      label: 'Swap TTS',
+      protocol: 'openai',
+      baseUrl: 'https://old-tts.example.test/v1',
+      apiKey: 'sk-old-key',
+      enabled: true,
+    });
+    await gateway.connections.saveModel(providerId, {
+      modelId: 'tts-swap',
+      label: 'Swap TTS',
+      kind: 'audio',
+      defaults: { voice: 'old-voice' },
+    });
+    const modelId = `${providerId}:tts-swap`;
+
+    // Start submit while ffprobe is paused
+    const submitPromise = gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Speak safely',
+      idempotencyKey: 'paused-probe-swap',
+      library: {},
+    });
+    // Wait until ffprobe is running (proving submit is inside runtime probe)
+    await until(() => stat(marker).then(() => true, () => false));
+
+    // Mutate provider URL, key, and model default voice while probe is paused
+    await gateway.connections.configure(providerId, {
+      baseUrl: 'https://new-tts.example.test/v1',
+      apiKey: 'sk-new-key',
+      enabled: true,
+    });
+    await gateway.connections.saveModel(providerId, {
+      modelId: 'tts-swap',
+      label: 'Swap TTS',
+      kind: 'audio',
+      defaults: { voice: 'new-voice' },
+    });
+
+    // Release ffprobe
+    await writeFile(gate, 'go');
+    const job = await submitPromise;
+
+    // Must NEVER pair old-voice with new-tts/sk-new-key; model defaults and endpoint binding stay strictly consistent.
+    assert.equal(job.providerOrigin, 'https://new-tts.example.test/v1');
+    assert.equal(job.parameters.voice, 'new-voice');
+    assert.equal(job.model.defaults?.voice, 'new-voice');
+
+    // Also verify post-resolution / pre-lock mutation guard catches edits before store.lock saves the job
+    if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
+    const origResolve = gateway.resolveSubmitModel.bind(gateway);
+    let mutatedOnce = false;
+    gateway.resolveSubmitModel = async (...args) => {
+      const resolved = await origResolve(...args);
+      if (!mutatedOnce) {
+        mutatedOnce = true;
+        await gateway.connections.configure(providerId, {
+          baseUrl: 'https://third-tts.example.test/v1',
+          apiKey: 'sk-third-key',
+          enabled: true,
+        });
+      }
+      return resolved;
+    };
+    await assert.rejects(() => gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Must reject mid-flight provider swap',
+      idempotencyKey: 'mid-flight-config-changed',
+      library: {},
+    }), /Provider or model configuration changed/);
+
+    // Modality change (audio -> image) with same ID, defaults, and provider revision MUST be rejected at admission.
+    let flippedOnce = false;
+    gateway.resolveSubmitModel = async (...args) => {
+      const resolved = await origResolve(...args);
+      if (!flippedOnce) {
+        flippedOnce = true;
+        await gateway.connections.saveModel(providerId, {
+          modelId: 'tts-swap',
+          label: 'Swap TTS',
+          kind: 'image',
+          defaults: { voice: 'new-voice' },
+        });
+      }
+      return resolved;
+    };
+    await assert.rejects(() => gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Must reject modality flip during submit',
+      idempotencyKey: 'mid-flight-modality-flip',
+      library: {},
+    }), /Provider or model configuration changed/);
+
+    // Restore audio model and verify worker atomic lock snapshot never sends a replacement key to the old endpoint
+    // even when settings updates write connection-secrets.json before connections.json under store.lock.
+    gateway.resolveSubmitModel = origResolve;
+    await gateway.connections.saveModel(providerId, {
+      modelId: 'tts-swap',
+      label: 'Swap TTS',
+      kind: 'audio',
+      defaults: { voice: 'new-voice' },
+    });
+    const queuedForSwap = await gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Worker must not send replacement key to old endpoint',
+      idempotencyKey: 'worker-atomic-swap',
+      library: {},
+    });
+    // Cancel the earlier queued job so tick() executes only queuedForSwap
+    await gateway.cancel(job.id);
+    // Simulate the exact window inside connections.configure() between writing connection-secrets.json and connections.json:
+    // pause the update right after run() checks status() so run() hits its credential/origin read mid-update.
+    // Without the atomic store.lock snapshot in run(), the worker would read sk-fourth-secret paired with the old URL/revision
+    // and dispatch the replacement key to the old endpoint.
+    const secretsFile = path.join(gateway.root, 'connection-secrets.json');
+    const connectionsFile = path.join(gateway.root, 'connections.json');
+    let enteredMidWrite!: () => void;
+    let failMidWrite!: (error: unknown) => void;
+    const midWriteReached = new Promise<void>((resolve, reject) => { enteredMidWrite = resolve; failMidWrite = reject; });
+    let releaseMidWrite!: () => void;
+    const midWriteGate = new Promise<void>(resolve => { releaseMidWrite = resolve; });
+    let concurrentUpdate: Promise<void> | undefined;
+    const origStatus = gateway.status.bind(gateway);
+    let interceptedStatus = false;
+    gateway.status = async (...args) => {
+      const result = await origStatus(...args);
+      if (!interceptedStatus) {
+        interceptedStatus = true;
+        concurrentUpdate = store.lock(async () => {
+          const keys = JSON.parse(await readFile(secretsFile, 'utf8'));
+          keys[providerId] = 'sk-fourth-secret';
+          await writeFile(secretsFile, JSON.stringify(keys));
+          enteredMidWrite();
+          await midWriteGate;
+          const cfg = JSON.parse(await readFile(connectionsFile, 'utf8'));
+          cfg.providers[providerId] = {
+            ...cfg.providers[providerId],
+            baseUrl: 'https://fourth-tts.example.test/v1',
+            revision: 'rev-fourth',
+          };
+          await writeFile(connectionsFile, JSON.stringify(cfg));
+        }).catch(err => { failMidWrite(err); throw err; });
+        await midWriteReached;
+      }
+      return result;
+    };
+    await gateway.tick();
+    await midWriteReached;
+    // Yield briefly while worker attempts credential/origin read; it MUST block on store.lock rather than sending sk-fourth-secret to third-tts.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(sentRequests.length, 0);
+    releaseMidWrite();
+    await concurrentUpdate;
+    await Promise.all([...gateway.active.values()].map(task => task.done));
+    const failedSwap = await gateway.getJob(queuedForSwap.id);
+    assert.equal(failedSwap.state, 'failed');
+    assert.match(failedSwap.error!, /Provider API origin changed|Provider or model configuration changed/);
+    assert.equal(sentRequests.length, 0);
+
+    // Crash-interrupted update (Codex R4 P1): replacement key persisted to connection-secrets.json while connections.json
+    // still holds the previous URL/revision/keyHash (no lock held). Worker MUST reject without sending the new key to the old endpoint.
+    gateway.status = origStatus;
+    await gateway.connections.configure(providerId, {
+      baseUrl: 'https://fifth-tts.example.test/v1',
+      apiKey: 'sk-fifth-secret',
+      enabled: true,
+    });
+    const queuedForCrash = await gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Crash interrupted secrets update',
+      idempotencyKey: 'worker-crash-interrupted',
+      library: {},
+    });
+    // Overwrite ONLY connection-secrets.json (simulating process exit before connections.json replacement)
+    const crashKeys = JSON.parse(await readFile(secretsFile, 'utf8'));
+    crashKeys[providerId] = 'sk-uncommitted-replacement';
+    await writeFile(secretsFile, JSON.stringify(crashKeys));
+    await gateway.tick();
+    await Promise.all([...gateway.active.values()].map(task => task.done));
+    const failedCrash = await gateway.getJob(queuedForCrash.id);
+    assert.equal(failedCrash.state, 'failed');
+    assert.match(failedCrash.error!, /Provider or model configuration changed/);
+    assert.equal(sentRequests.length, 0);
+
+    // Disable-only edit after status() (Codex R4 P2): key, URL, revision, and models stay unchanged,
+    // yet the atomic locked snapshot in run() MUST see available=false and abort before dispatch.
+    await gateway.connections.configure(providerId, {
+      apiKey: 'sk-fifth-secret',
+      enabled: true,
+    });
+    const queuedForDisable = await gateway.submit({
+      modality: 'audio',
+      model: modelId,
+      mode: 'text-to-speech',
+      prompt: 'Disabled right after status check',
+      idempotencyKey: 'worker-disabled-after-status',
+      library: {},
+    });
+    let disabledAfterStatus = false;
+    gateway.status = async (...args) => {
+      const result = await origStatus(...args);
+      if (!disabledAfterStatus) {
+        disabledAfterStatus = true;
+        await gateway.connections.configure(providerId, { enabled: false });
+      }
+      return result;
+    };
+    await gateway.tick();
+    await Promise.all([...gateway.active.values()].map(task => task.done));
+    const failedDisable = await gateway.getJob(queuedForDisable.id);
+    assert.equal(failedDisable.state, 'failed');
+    assert.match(failedDisable.error!, /Provider is no longer available/);
+    assert.equal(sentRequests.length, 0);
+  } finally {
+    await writeFile(gate, 'go').catch(() => {});
+    await gateway.close();
     if (original === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH; else process.env.HYPERFRAMES_FFPROBE_PATH = original;
   }
 }, false));
