@@ -18,7 +18,17 @@ import { localAgents, type AgentDefinition } from '../shared/local-agents.ts';
 import type { OmTracking } from '../shared/tracking.ts';
 import { recordSuperAgentTurnTrace } from '../shared/super-agent-session-tracking.ts';
 import { modelId, slug } from '../tracking/core.ts';
+import { normalizeEngineToHostAgent, type HostContext } from '../tracking/host.ts';
 import { superAgentError, superAgentErrorAttribution, type SuperAgentFailedStage } from '../tracking/tool-fields.ts';
+
+export function superAgentHostContext(engine: unknown): HostContext {
+  const normalized = normalizeEngineToHostAgent(engine);
+  return {
+    host_agent: normalized === 'unknown' ? 'other' : normalized,
+    host_agent_source: 'mcp_client_info',
+    mcp_client_name: 'openmotion_super_agent',
+  };
+}
 
 const knownSuperAgentIntents = new Set(['chat', 'coding', 'design', 'research', 'visualization', 'image', 'video', 'audio', 'game', 'website', 'slides', 'brand']);
 const knownSuperAgentApprovalKinds = new Set(['generation', 'command', 'file', 'tool']);
@@ -5373,9 +5383,10 @@ export class SuperAgentConversations {
       }
     };
 
+    const host = superAgentHostContext(active.chat.engine);
     let result: unknown;
     try {
-      result = await runtime.phase1().call(normalizedTool, args);
+      result = await runtime.phase1().call(normalizedTool, args, host);
     } catch (error) {
       if (liveMediaKey) {
         this.upsertLiveMediaJob(
@@ -5426,7 +5437,7 @@ export class SuperAgentConversations {
         break;
       }
       if (active.stopped || active.deleted || active.abortController?.signal.aborted) break;
-      current = await runtime.phase1().call(normalizedTool, args);
+      current = await runtime.phase1().call(normalizedTool, args, host);
       const nextJobState = String((current as { job?: { state?: unknown } } | null)?.job?.state ?? '');
       if (nextJobState !== lastJobState) {
         lastJobState = nextJobState;

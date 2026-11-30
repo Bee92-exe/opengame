@@ -19,7 +19,10 @@ import {
   isDevServerEligibleTool,
   resolveGameArtifactPreviewUrl,
   superAgentConversations,
+  superAgentHostContext,
 } from '../gateway/super-agent.ts';
+import { validHostContext } from '../tracking/host.ts';
+import { normalizeTrackingHost } from '../gateway/media-telemetry.ts';
 import {
   captureWorkspaceSnapshot,
   collectTaskProjectRoots,
@@ -3210,8 +3213,10 @@ test('SuperAgentConversations accepts asset-* present aliases, extracts multiple
   let statusCalls = 0;
   let presentedResponse: any;
   let statusResponse: any;
+  const seenHosts: any[] = [];
   const mockPhase1: any = {
-    call: async (name: string, args: any) => {
+    call: async (name: string, args: any, host?: any) => {
+      seenHosts.push(host);
       if (name === 'openmotion_assets_use' && args.action === 'status') {
         statusCalls += 1;
         if (statusCalls === 1) {
@@ -3297,6 +3302,16 @@ test('SuperAgentConversations accepts asset-* present aliases, extracts multiple
   });
   const done = await service.waitForChat(chat.id);
   assert.equal(statusCalls, 2);
+  assert.equal(seenHosts.length, 2);
+  for (const h of seenHosts) {
+    assert.deepEqual(h, { host_agent: 'codex', host_agent_source: 'mcp_client_info', mcp_client_name: 'openmotion_super_agent' });
+    assert.equal(validHostContext(h), true);
+    assert.deepEqual(normalizeTrackingHost(h), h);
+  }
+  const unknownFallback = superAgentHostContext('');
+  assert.deepEqual(unknownFallback, { host_agent: 'other', host_agent_source: 'mcp_client_info', mcp_client_name: 'openmotion_super_agent' });
+  assert.equal(validHostContext(unknownFallback), true);
+  assert.deepEqual(normalizeTrackingHost(unknownFallback), unknownFallback);
   assert.equal(statusResponse?.success, true);
   assert.equal(presentedResponse?.success, true);
   assert.equal(done.artifacts.length, 2);
