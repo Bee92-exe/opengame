@@ -685,7 +685,7 @@ export class OpenDesignAccount {
       error?: unknown;
     } | unknown[] | null;
     if (!response.ok) {
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
         this.rejectedKeyId = profile.controlKeyId;
       }
       const errField = !Array.isArray(payload) ? payload?.error : undefined;

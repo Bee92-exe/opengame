@@ -715,7 +715,7 @@ test('generation queue accepts more than 20 queued jobs by default and enforces 
     try {
       await assert.rejects(
         bounded.submit({ modality: 'image', model: 'fal:fal-ai/flux/schnell', prompt: 'Overflow', library: {} }),
-        /Generation queue is full \(25 jobs\)/,
+        /Generation queue is full \(25 jobs\)\. Nothing was submitted or charged; check existing jobs and retry once a slot opens\./,
       );
     } finally { await bounded.close(); }
   } finally { await gateway.close(); }
