@@ -7,7 +7,7 @@ import { checkDocument } from '../../scripts/check-readme-resources.mjs';
 import { validateMediaManifest } from '../../shared/repository-media.ts';
 
 const presentationDocs = new Set([
-  'README.md', 'README.zh-CN.md', 'README.REVERSE-ENGINEERING.md',
+  'README.md', 'README.zh-CN.md', 'README.ja.md', 'README.REVERSE-ENGINEERING.md',
   'docs/README.md', 'docs/README.zh-CN.md', 'docs/README.ja.md',
 ]);
 
